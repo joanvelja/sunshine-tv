@@ -13,7 +13,10 @@
 #import "av_audio.h"
 
 // standard includes
+#include <algorithm>
 #include <atomic>
+#include <unistd.h>
+#include <vector>
 
 // local includes
 #include "coreaudio_helpers.h"
@@ -72,6 +75,25 @@ namespace platf {
     return started;
   }
 
+  std::vector<SInt32> build_audio_channel_map(UInt32 source_channels, UInt32 target_channels) {
+    std::vector<SInt32> map(target_channels, -1);
+    if (source_channels == 0 || target_channels == 0) {
+      return map;
+    }
+    if (source_channels == 1) {
+      map[0] = 0;
+      if (target_channels >= 2) {
+        map[1] = 0;
+      }
+      return map;
+    }
+    const UInt32 copy_channels = std::min(source_channels, target_channels);
+    for (UInt32 ch = 0; ch < copy_channels; ++ch) {
+      map[ch] = static_cast<SInt32>(ch);
+    }
+    return map;
+  }
+
   /**
    * @brief Real-time AudioConverter input callback for format conversion.
    * Provides audio data to AudioConverter during format conversion process using pure C++ for optimal performance.
@@ -86,10 +108,13 @@ namespace platf {
   OSStatus audioConverterComplexInputProc(AudioConverterRef inAudioConverter, UInt32 *ioNumberDataPackets, AudioBufferList *ioData, AudioStreamPacketDescription **outDataPacketDescription, void *inUserData) {
     auto *inputInfo = static_cast<AudioConverterInputData *>(inUserData);
 
-    // Check if we've already provided all available frames
+    // Check if we've already provided all available frames for this IO callback.
+    // When invoked by a live AudioConverter (non-null), return k_audio_converter_input_exhausted
+    // instead of noErr so AudioConverterFillComplexBuffer preserves its polyphase SRC filter state
+    // across callbacks rather than treating 0 packets + noErr as end-of-stream.
     if (inputInfo->framesProvided >= inputInfo->inputFrames) {
       *ioNumberDataPackets = 0;
-      return noErr;
+      return inAudioConverter ? k_audio_converter_input_exhausted : noErr;
     }
 
     // Calculate how many frames we can provide (don't exceed remaining frames)
@@ -185,14 +210,14 @@ namespace platf {
             nullptr
           );
 
-          if (converterStatus == noErr && outputFrameCount > 0) {
-            // AudioConverter did all the work: sample rate + channels + optimal frame count
-            UInt32 actualOutputBytes = outputFrameCount * clientChannels * sizeof(float);
-            produceOrCountDrop(avAudio, procData->conversionBuffer, actualOutputBytes);
-            didWriteData = true;
-          } else {
-            // Fallback: write original data
-            produceOrCountDrop(avAudio, inputBuffer.mData, inputBuffer.mDataByteSize);
+          const bool converterOk = converterStatus == noErr || converterStatus == k_audio_converter_input_exhausted;
+          if (converterOk) {
+            if (outputFrameCount > 0) {
+              UInt32 actualOutputBytes = outputFrameCount * clientChannels * sizeof(float);
+              produceOrCountDrop(avAudio, procData->conversionBuffer, actualOutputBytes);
+            }
+            // Even if outputFrameCount == 0 (resampler primed its filter delay line on a tiny chunk),
+            // never push unconverted raw device samples or inject mid-stream silence.
             didWriteData = true;
           }
         } else {
@@ -317,21 +342,26 @@ namespace platf {
 
   BOOST_LOG(info) << "Setting up microphone: "sv << [[device localizedName] UTF8String] << " with "sv << sampleRate << "Hz, "sv << frameSize << " frames, "sv << (int) channels << " channels"sv;
 
-  self.audioCaptureSession = [[AVCaptureSession alloc] init];
+  AVCaptureSession *session = [[AVCaptureSession alloc] init];
+  self.audioCaptureSession = session;
 
-  NSError *nsError;
+  NSError *nsError = nil;
+  // +deviceInputWithDevice:error: returns an autoreleased object; do not manually release/dealloc it.
   AVCaptureDeviceInput *audioInput = [AVCaptureDeviceInput deviceInputWithDevice:device error:&nsError];
   if (audioInput == nil) {
     BOOST_LOG(error) << "Failed to create audio input from device: "sv << (nsError ? [[nsError localizedDescription] UTF8String] : "unknown error"sv);
+    self.audioCaptureSession = nil;
+    [session release];
     return -1;
   }
 
-  if ([self.audioCaptureSession canAddInput:audioInput]) {
-    [self.audioCaptureSession addInput:audioInput];
+  if ([session canAddInput:audioInput]) {
+    [session addInput:audioInput];
     BOOST_LOG(debug) << "Successfully added audio input to capture session"sv;
   } else {
     BOOST_LOG(error) << "Cannot add audio input to capture session"sv;
-    [audioInput dealloc];
+    self.audioCaptureSession = nil;
+    [session release];
     return -1;
   }
 
@@ -351,14 +381,16 @@ namespace platf {
   dispatch_queue_t recordingQueue = dispatch_queue_create("audioSamplingQueue", qos);
 
   [audioOutput setSampleBufferDelegate:self queue:recordingQueue];
+  dispatch_release(recordingQueue);
 
-  if ([self.audioCaptureSession canAddOutput:audioOutput]) {
-    [self.audioCaptureSession addOutput:audioOutput];
+  if ([session canAddOutput:audioOutput]) {
+    [session addOutput:audioOutput];
     BOOST_LOG(debug) << "Successfully added audio output to capture session"sv;
   } else {
     BOOST_LOG(error) << "Cannot add audio output to capture session"sv;
-    [audioInput release];
     [audioOutput release];
+    self.audioCaptureSession = nil;
+    [session release];
     return -1;
   }
 
@@ -368,10 +400,9 @@ namespace platf {
   [self initializeAudioBuffer:channels];
   BOOST_LOG(debug) << "Audio buffer initialized for microphone capture"sv;
 
-  [self.audioCaptureSession startRunning];
+  [session startRunning];
   BOOST_LOG(info) << "Audio capture session started successfully"sv;
 
-  [audioInput release];
   [audioOutput release];
 
   return 0;
@@ -389,19 +420,29 @@ namespace platf {
   didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
          fromConnection:(AVCaptureConnection *)connection {
   if (connection == self.audioConnection) {
-    AudioBufferList audioBufferList;
-    CMBlockBufferRef blockBuffer;
+    AudioBufferList audioBufferList {};
+    CMBlockBufferRef blockBuffer = nullptr;
 
-    CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer, NULL, &audioBufferList, sizeof(audioBufferList), NULL, NULL, 0, &blockBuffer);
-
-    // NSAssert(audioBufferList.mNumberBuffers == 1, @"Expected interleaved PCM format but buffer contained %u streams", audioBufferList.mNumberBuffers);
-
-    // this is safe, because an interleaved PCM stream has exactly one buffer,
-    // and we don't want to do sanity checks in a performance critical exec path
-    AudioBuffer audioBuffer = audioBufferList.mBuffers[0];
-
-    platf::produceOrCountDrop(self, audioBuffer.mData, audioBuffer.mDataByteSize);
-    dispatch_semaphore_signal(self->audioSemaphore);
+    const OSStatus status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+      sampleBuffer,
+      NULL,
+      &audioBufferList,
+      sizeof(audioBufferList),
+      NULL,
+      NULL,
+      0,
+      &blockBuffer
+    );
+    if (status == noErr && audioBufferList.mNumberBuffers > 0) {
+      AudioBuffer audioBuffer = audioBufferList.mBuffers[0];
+      if (audioBuffer.mData && audioBuffer.mDataByteSize > 0) {
+        platf::produceOrCountDrop(self, audioBuffer.mData, audioBuffer.mDataByteSize);
+        dispatch_semaphore_signal(self->audioSemaphore);
+      }
+    }
+    if (blockBuffer) {
+      CFRelease(blockBuffer);
+    }
   }
 }
 
@@ -598,8 +639,10 @@ namespace platf {
 
   // Cleanup microphone session (AVFoundation path)
   if (self.audioCaptureSession) {
-    [self.audioCaptureSession stopRunning];
+    AVCaptureSession *session = self.audioCaptureSession;
+    [session stopRunning];
     self.audioCaptureSession = nil;
+    [session release];
     BOOST_LOG(debug) << "Audio capture session stopped and released"sv;
   }
   self.audioConnection = nil;
@@ -653,11 +696,69 @@ namespace platf {
 - (CATapDescription *)createSystemTapDescriptionForChannels:(UInt8)channels {
   using namespace std::literals;
 
-  BOOST_LOG(debug) << "Creating tap description for "sv << (int) channels << " channels (using stereo tap)"sv;
-  NSArray *excludeProcesses = @[];
+  BOOST_LOG(debug) << "Creating tap description for "sv << (int) channels << " channels"sv;
+  NSMutableArray<NSNumber *> *excludeProcesses = [NSMutableArray array];
+  {
+    pid_t selfPid = getpid();
+    AudioObjectID selfProcessObject = kAudioObjectUnknown;
+    UInt32 processSize = sizeof(selfProcessObject);
+    AudioObjectPropertyAddress pidAddr = {
+      .mSelector = kAudioHardwarePropertyTranslatePIDToProcessObject,
+      .mScope = kAudioObjectPropertyScopeGlobal,
+      .mElement = kAudioObjectPropertyElementMain,
+    };
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &pidAddr, sizeof(selfPid), &selfPid, &processSize, &selfProcessObject) == noErr && selfProcessObject != kAudioObjectUnknown) {
+      [excludeProcesses addObject:[NSNumber numberWithUnsignedInt:selfProcessObject]];
+    }
+  }
 
-  // Always use stereo tap - it handles mono by duplicating to left/right channels
-  CATapDescription *tapDescription = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:excludeProcesses];
+  CATapDescription *tapDescription = nil;
+  if (channels > 2) {
+    // When the default output device actually exposes >= `channels` discrete channels (e.g. HDMI AVR),
+    // tap its multichannel stream directly instead of downmixing to stereo first.
+    AudioDeviceID defaultOutput = kAudioObjectUnknown;
+    UInt32 devSize = sizeof(defaultOutput);
+    AudioObjectPropertyAddress defaultAddr = {
+      .mSelector = kAudioHardwarePropertyDefaultOutputDevice,
+      .mScope = kAudioObjectPropertyScopeGlobal,
+      .mElement = kAudioObjectPropertyElementMain,
+    };
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &defaultAddr, 0, NULL, &devSize, &defaultOutput) == noErr && defaultOutput != kAudioObjectUnknown) {
+      AudioObjectPropertyAddress outStreamAddr = {
+        .mSelector = kAudioDevicePropertyStreamConfiguration,
+        .mScope = kAudioDevicePropertyScopeOutput,
+        .mElement = kAudioObjectPropertyElementMain,
+      };
+      UInt32 cfgSize = 0;
+      UInt32 hwOutChannels = 0;
+      if (AudioObjectGetPropertyDataSize(defaultOutput, &outStreamAddr, 0, NULL, &cfgSize) == noErr && cfgSize >= sizeof(AudioBufferList)) {
+        auto *cfg = static_cast<AudioBufferList *>(malloc(cfgSize));
+        if (cfg) {
+          if (AudioObjectGetPropertyData(defaultOutput, &outStreamAddr, 0, NULL, &cfgSize, cfg) == noErr && cfg->mNumberBuffers > 0) {
+            hwOutChannels = cfg->mBuffers[0].mNumberChannels;
+          }
+          free(cfg);
+        }
+      }
+      if (hwOutChannels >= channels) {
+        CFStringRef uidRef = nullptr;
+        UInt32 uidSize = sizeof(uidRef);
+        AudioObjectPropertyAddress uidAddr = {
+          .mSelector = kAudioDevicePropertyDeviceUID,
+          .mScope = kAudioObjectPropertyScopeGlobal,
+          .mElement = kAudioObjectPropertyElementMain,
+        };
+        if (AudioObjectGetPropertyData(defaultOutput, &uidAddr, 0, NULL, &uidSize, &uidRef) == noErr && uidRef) {
+          tapDescription = [[CATapDescription alloc] initExcludingProcesses:excludeProcesses andDeviceUID:(NSString *) uidRef withStream:0];
+          BOOST_LOG(info) << "Core Audio tap: capturing discrete "sv << hwOutChannels << "-channel stream from output device"sv;
+          CFRelease(uidRef);
+        }
+      }
+    }
+  }
+  if (!tapDescription) {
+    tapDescription = [[CATapDescription alloc] initStereoGlobalTapButExcludeProcesses:excludeProcesses];
+  }
 
   // Set unique name and UUID for this instance
   NSString *uniqueName = [NSString stringWithFormat:@"SunshineAVAudio-Tap-%p", (void *) self];
@@ -675,13 +776,14 @@ namespace platf {
     [tapDescription setPrivate:YES];
   }
 
-  // Set mute behavior based on the hostAudioEnabled property
+  // Set mute behavior based on the hostAudioEnabled property.
+  // CATapMutedWhenTapped ensures host speakers unmute automatically if the IOProc stops or crashes.
   if (self.hostAudioEnabled) {
     tapDescription.muteBehavior = CATapUnmuted;  // Audio to both tap and speakers
     BOOST_LOG(debug) << "Core Audio tap: Host audio enabled (unmuted)"sv;
   } else {
-    tapDescription.muteBehavior = CATapMuted;  // Audio to tap only, speakers muted
-    BOOST_LOG(debug) << "Core Audio tap: Host audio disabled (muted)"sv;
+    tapDescription.muteBehavior = CATapMutedWhenTapped;  // Muted only while actively tapped
+    BOOST_LOG(debug) << "Core Audio tap: Host audio muted while tapped"sv;
   }
 
   // Create the tap
@@ -865,6 +967,19 @@ namespace platf {
     if (converterStatus != noErr) {
       BOOST_LOG(error) << "AudioConverterNew failed: " << ca::Status(converterStatus);
       return converterStatus;
+    }
+
+    if (aggregateDeviceChannels != clientChannels) {
+      const auto channelMap = platf::build_audio_channel_map(aggregateDeviceChannels, clientChannels);
+      const OSStatus mapStatus = AudioConverterSetProperty(
+        self->ioProcData->audioConverter,
+        kAudioConverterChannelMap,
+        static_cast<UInt32>(channelMap.size() * sizeof(SInt32)),
+        channelMap.data()
+      );
+      if (mapStatus != noErr) {
+        BOOST_LOG(warning) << "AudioConverterSetProperty(kAudioConverterChannelMap) failed: "sv << mapStatus;
+      }
     }
     BOOST_LOG(debug) << "AudioConverter created successfully for "sv << aggregateDeviceSampleRate << "Hz/" << aggregateDeviceChannels << "ch -> " << clientSampleRate << "Hz/" << (int) clientChannels << "ch"sv;
   } else {

@@ -11,6 +11,7 @@
 
   // standard includes
   #include <chrono>
+  #include <cmath>
   #include <cstdint>
   #include <cstring>
   #include <string>
@@ -68,7 +69,7 @@ struct ProcessSystemAudioIOProcTestParams {
  * @brief Test suite for AVAudio class functionality.
  * Parameterized test class for testing Core Audio system tap functionality.
  */
-class AVAudioTest: public PlatformTestSuite, public ::testing::WithParamInterface<ProcessSystemAudioIOProcTestParams> {};
+class AVAudioTest: public BaseTest, public ::testing::WithParamInterface<ProcessSystemAudioIOProcTestParams> {};
 
 /**
  * @brief Test that findMicrophone handles nil input gracefully.
@@ -653,6 +654,119 @@ TEST_F(AVAudioTest, SystemAudioIOProcCountsDroppedBytes) {
   @catch (NSException *exception) {
     FAIL() << "Caught NSException: " << ([exception.reason UTF8String] ?: "unknown reason");
   }
+}
+
+TEST_F(AVAudioTest, ChannelMapPreservesStereoAndSilencesUnmappedSurroundChannels) {
+  EXPECT_EQ(platf::build_audio_channel_map(1, 2), (std::vector<SInt32> {0, 0}));
+  EXPECT_EQ(platf::build_audio_channel_map(1, 6), (std::vector<SInt32> {0, 0, -1, -1, -1, -1}));
+  EXPECT_EQ(platf::build_audio_channel_map(2, 6), (std::vector<SInt32> {0, 1, -1, -1, -1, -1}));
+  EXPECT_EQ(platf::build_audio_channel_map(2, 8), (std::vector<SInt32> {0, 1, -1, -1, -1, -1, -1, -1}));
+  EXPECT_EQ(platf::build_audio_channel_map(6, 6), (std::vector<SInt32> {0, 1, 2, 3, 4, 5}));
+}
+
+TEST_F(AVAudioTest, ResamplerPreservesPhaseContinuityAcrossCallbacksAndMapsStereoTo51) {
+  AVAudio *avAudio = [[AVAudio alloc] init];
+  constexpr UInt32 src_rate = 44100;
+  constexpr UInt32 dst_rate = 48000;
+  constexpr UInt32 src_ch = 2;
+  constexpr UInt32 dst_ch = 6;
+  constexpr UInt32 callback_frames = 441;  // 10 ms @ 44.1 kHz
+  [avAudio initializeAudioBuffer:dst_ch];
+
+  AudioStreamBasicDescription src_fmt {};
+  src_fmt.mSampleRate = src_rate;
+  src_fmt.mFormatID = kAudioFormatLinearPCM;
+  src_fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+  src_fmt.mBytesPerPacket = sizeof(float) * src_ch;
+  src_fmt.mFramesPerPacket = 1;
+  src_fmt.mBytesPerFrame = sizeof(float) * src_ch;
+  src_fmt.mChannelsPerFrame = src_ch;
+  src_fmt.mBitsPerChannel = 32;
+
+  AudioStreamBasicDescription dst_fmt {};
+  dst_fmt.mSampleRate = dst_rate;
+  dst_fmt.mFormatID = kAudioFormatLinearPCM;
+  dst_fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+  dst_fmt.mBytesPerPacket = sizeof(float) * dst_ch;
+  dst_fmt.mFramesPerPacket = 1;
+  dst_fmt.mBytesPerFrame = sizeof(float) * dst_ch;
+  dst_fmt.mChannelsPerFrame = dst_ch;
+  dst_fmt.mBitsPerChannel = 32;
+
+  AudioConverterRef converter = nullptr;
+  ASSERT_EQ(AudioConverterNew(&src_fmt, &dst_fmt, &converter), noErr);
+  const auto map = platf::build_audio_channel_map(src_ch, dst_ch);
+  ASSERT_EQ(
+    AudioConverterSetProperty(converter, kAudioConverterChannelMap, static_cast<UInt32>(map.size() * sizeof(SInt32)), map.data()),
+    noErr
+  );
+
+  std::vector<float> conversion_buf(callback_frames * 4 * dst_ch, 0.0f);
+  AVAudioIOProcData proc_data {};
+  proc_data.avAudio = avAudio;
+  proc_data.clientRequestedChannels = dst_ch;
+  proc_data.clientRequestedFrameSize = 480;
+  proc_data.clientRequestedSampleRate = dst_rate;
+  proc_data.aggregateDeviceChannels = src_ch;
+  proc_data.aggregateDeviceSampleRate = src_rate;
+  proc_data.audioConverter = converter;
+  proc_data.conversionBuffer = conversion_buf.data();
+  proc_data.conversionBufferSize = static_cast<UInt32>(conversion_buf.size() * sizeof(float));
+
+  std::vector<float> collected;
+  constexpr double freq = 440.0;
+  constexpr double two_pi = 6.283185307179586;
+  UInt32 sample_cursor = 0;
+  AudioTimeStamp ts {};
+  AudioBufferList out_dummy {};
+
+  for (int cb = 0; cb < 12; ++cb) {
+    std::vector<float> in_samples(callback_frames * src_ch);
+    for (UInt32 f = 0; f < callback_frames; ++f, ++sample_cursor) {
+      const float s = static_cast<float>(std::sin(two_pi * freq * sample_cursor / src_rate));
+      in_samples[f * src_ch + 0] = s;
+      in_samples[f * src_ch + 1] = -s;
+    }
+    AudioBufferList input {};
+    input.mNumberBuffers = 1;
+    input.mBuffers[0].mNumberChannels = src_ch;
+    input.mBuffers[0].mDataByteSize = static_cast<UInt32>(in_samples.size() * sizeof(float));
+    input.mBuffers[0].mData = in_samples.data();
+
+    ASSERT_EQ(platf::systemAudioIOProc(0, &ts, &input, &ts, &out_dummy, &ts, &proc_data), noErr);
+
+    uint32_t avail = 0;
+    const auto *tail = static_cast<const float *>(TPCircularBufferTail(&avAudio->audioSampleBuffer, &avail));
+    ASSERT_EQ(avail % (dst_ch * sizeof(float)), 0u);
+    if (avail > 0) {
+      const size_t floats = avail / sizeof(float);
+      collected.insert(collected.end(), tail, tail + floats);
+      TPCircularBufferConsume(&avAudio->audioSampleBuffer, avail);
+    }
+  }
+
+  const size_t out_frames = collected.size() / dst_ch;
+  EXPECT_GT(out_frames, 5000u);
+
+  // Skip the initial ~64-frame FIR priming transient and verify smooth sine continuity + silent surround channels.
+  constexpr float max_expected_step = 2.0f * static_cast<float>(two_pi * freq / dst_rate) + 0.03f;
+  float max_observed_step = 0.0f;
+  for (size_t f = 64; f + 1 < out_frames; ++f) {
+    const float fl = collected[f * dst_ch + 0];
+    const float fr = collected[f * dst_ch + 1];
+    const float next_fl = collected[(f + 1) * dst_ch + 0];
+    EXPECT_NEAR(fl, -fr, 1e-3f);
+    for (size_t ch = 2; ch < dst_ch; ++ch) {
+      ASSERT_FLOAT_EQ(collected[f * dst_ch + ch], 0.0f);
+    }
+    max_observed_step = std::max(max_observed_step, std::abs(next_fl - fl));
+  }
+  // An EOF filter reset on every 10 ms callback produces large step glitches (> 0.25); continuous resampling stays <= ~0.09.
+  EXPECT_LT(max_observed_step, max_expected_step);
+
+  AudioConverterDispose(converter);
+  [avAudio cleanupAudioBuffer];
+  [avAudio release];
 }
 
 #endif  // __APPLE__

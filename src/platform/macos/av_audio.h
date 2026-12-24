@@ -78,6 +78,26 @@ namespace platf {
   OSStatus systemAudioIOProc(AudioObjectID inDevice, const AudioTimeStamp *_Nullable inNow, const AudioBufferList *_Nullable inInputData, const AudioTimeStamp *_Nullable inInputTime, AudioBufferList *_Nullable outOutputData, const AudioTimeStamp *_Nullable inOutputTime, void *_Nullable inClientData);
 
   /**
+   * @brief Custom non-zero sentinel status returned by `audioConverterComplexInputProc` when the current callback's input frames are exhausted.
+   *
+   * Returning `noErr` with `*ioNumberDataPackets = 0` tells `AudioConverterFillComplexBuffer` that the stream reached EOF, flushing
+   * its polyphase resampler state on every IO callback and producing audible clicks when resampling (e.g., 44.1/96 kHz -> 48 kHz).
+   */
+  constexpr OSStatus k_audio_converter_input_exhausted = 'need';
+
+  /**
+   * @brief Build a deterministic `kAudioConverterChannelMap` mapping `source_channels` into `target_channels`.
+   *
+   * Mono sources duplicate channel 0 to Front Left and Front Right (`[0, 0, -1, ...]`); stereo sources map
+   * 1:1 into Front Left and Front Right and silence unmapped surround channels (`[0, 1, -1, -1, ...]`).
+   *
+   * @param source_channels Input channel count from the capture device.
+   * @param target_channels Output channel count requested by Moonlight.
+   * @return Channel map vector of length `target_channels` suitable for `kAudioConverterChannelMap`.
+   */
+  std::vector<SInt32> build_audio_channel_map(UInt32 source_channels, UInt32 target_channels);
+
+  /**
    * @brief Frames of audio the shared ring buffer holds: 200 ms at 48 kHz.
    *
    * The capture thread can run well over 100 ms late under load, and a write into a full ring loses the whole
