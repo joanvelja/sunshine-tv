@@ -142,5 +142,33 @@ onMounted(async () => {
         :config="config"
     />
 
+    <PlatformLayout :platform="platform">
+      <template #macos>
+        <Checkbox class="mb-3"
+                  id="macos_virtual_display"
+                  locale-prefix="config"
+                  v-model="config.macos_virtual_display"
+                  default="true"
+        ></Checkbox>
+
+        <div class="mb-3" v-if="config.macos_virtual_display === 'enabled'">
+          <label for="macos_virtual_display_scale" class="form-label">{{ $t('config.macos_virtual_display_scale') }}</label>
+          <select id="macos_virtual_display_scale" class="form-select" v-model="config.macos_virtual_display_scale">
+            <option value="auto">{{ $t('config.macos_virtual_display_scale_auto') }}</option>
+            <option value="hidpi">{{ $t('config.macos_virtual_display_scale_hidpi') }}</option>
+            <option value="native">{{ $t('config.macos_virtual_display_scale_native') }}</option>
+          </select>
+          <div class="form-text">{{ $t('config.macos_virtual_display_scale_desc') }}</div>
+        </div>
+
+        <Checkbox class="mb-3"
+                  id="macos_blank_builtin_display"
+                  locale-prefix="config"
+                  v-model="config.macos_blank_builtin_display"
+                  default="true"
+        ></Checkbox>
+      </template>
+    </PlatformLayout>
+
   </div>
 </template>

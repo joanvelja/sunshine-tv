@@ -66,7 +66,10 @@
       },
       "max_bitrate": 0,
       "max_stream_resolution": "",
-      "minimum_fps_target": 0
+      "minimum_fps_target": 0,
+      "macos_virtual_display": "enabled",
+      "macos_virtual_display_scale": "auto",
+      "macos_blank_builtin_display": "enabled"
     }
   },
   {

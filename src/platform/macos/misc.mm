@@ -14,8 +14,10 @@
 
 // standard includes
 #include <algorithm>
+#include <cstdlib>
 #include <future>
 #include <memory>
+#include <mutex>
 
 // platform includes
 #include <AppKit/AppKit.h>
@@ -26,6 +28,7 @@
 #include <fcntl.h>
 #include <Foundation/Foundation.h>
 #include <ifaddrs.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <mach-o/dyld.h>
 #include <net/if_dl.h>
 #include <pwd.h>
@@ -43,6 +46,7 @@
 #include "src/entry_handler.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/platform/macos/virtual_display.h"
 
 using namespace std::literals;
 namespace fs = std::filesystem;
@@ -515,12 +519,76 @@ namespace platf {
     // Unimplemented
   }
 
+  namespace {
+    struct stream_activity_state_t {
+      std::mutex mutex;
+      id<NSObject> activity_token {nil};
+    };
+
+    stream_activity_state_t &stream_activity_state() {
+      static auto *state = new stream_activity_state_t();
+      return *state;
+    }
+
+    void register_stream_atexit_cleanup() {
+      static std::once_flag once;
+      std::call_once(once, []() {
+        std::atexit([]() {
+          restore_builtin_display_brightness();
+          teardown_virtual_display();
+        });
+      });
+    }
+  }  // namespace
+
   void streaming_will_start() {
-    // Nothing to do
+    register_stream_atexit_cleanup();
+
+    @autoreleasepool {
+      auto &state = stream_activity_state();
+      {
+        std::lock_guard lock {state.mutex};
+        if (!state.activity_token) {
+          const NSActivityOptions options = NSActivityUserInitiated |
+                                            NSActivityLatencyCritical |
+                                            NSActivityIdleDisplaySleepDisabled |
+                                            NSActivityIdleSystemSleepDisabled;
+          id<NSObject> token = [[NSProcessInfo processInfo] beginActivityWithOptions:options
+                                                                              reason:@"Sunshine TV active stream"];
+          state.activity_token = [token retain];
+        }
+      }
+
+      IOPMAssertionID assertion_id = kIOPMNullAssertionID;
+      (void) IOPMAssertionDeclareUserActivity(CFSTR("Sunshine TV stream start"), kIOPMUserActiveLocal, &assertion_id);
+      if (assertion_id != kIOPMNullAssertionID) {
+        (void) IOPMAssertionRelease(assertion_id);
+      }
+
+      if (config::video.macos_blank_builtin_display) {
+        (void) blank_builtin_display_for_stream();
+      }
+    }
   }
 
   void streaming_will_stop() {
-    // Nothing to do
+    @autoreleasepool {
+      restore_builtin_display_brightness();
+
+      id<NSObject> old_token = nil;
+      {
+        auto &state = stream_activity_state();
+        std::lock_guard lock {state.mutex};
+        old_token = state.activity_token;
+        state.activity_token = nil;
+      }
+      if (old_token) {
+        [[NSProcessInfo processInfo] endActivity:old_token];
+        [old_token release];
+      }
+
+      teardown_virtual_display();
+    }
   }
 
   static pid_t g_restart_child_pid = 0;  ///< PID of the restarted child process for signal forwarding.

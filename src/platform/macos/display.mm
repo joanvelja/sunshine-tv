@@ -26,6 +26,7 @@
 #include "src/platform/macos/misc.h"
 #import "src/platform/macos/sc_capture.h"
 #include "src/platform/macos/sc_capture_loop.h"
+#include "src/platform/macos/virtual_display.h"
 #include "src/platform/macos/vt_encoder.h"
 #include "src/utility.h"
 
@@ -605,8 +606,8 @@ namespace platf {
       BOOST_LOG(debug) << "Unable to create display sleep prevention assertion"sv;
     }
 
-    // Default to main display
-    CGDirectDisplayID display_id = CGMainDisplayID();
+    // Prefer Sunshine's active stream-managed virtual TV display when online, otherwise main display.
+    CGDirectDisplayID display_id = platf::active_virtual_display_id().value_or(CGMainDisplayID());
 
     if (const auto configured_display_id {parse_display_id(display_name)}) {
       display_id = *configured_display_id;
@@ -730,7 +731,7 @@ namespace platf {
       }
     }
 
-    return display_names;
+    return platf::prioritize_display_names(std::move(display_names), platf::active_virtual_display_id(), CGMainDisplayID());
   }
 
   /**

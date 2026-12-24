@@ -1859,6 +1859,82 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### macos_virtual_display
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            On macOS, automatically create a virtual 16:9 TV screen matched to your TV's resolution, frame rate, and HDR setting whenever Moonlight connects, and remove it as soon as you disconnect so all windows return to your physical Mac screen. Skipped automatically if you set an explicit Display Id or already started a virtual screen with <code>tvscreen</code>.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            macos_virtual_display = enabled
+            @endcode</td>
+    </tr>
+</table>
+
+### macos_virtual_display_scale
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Controls how large macOS menus, text, and windows appear on the automatic virtual TV screen. In automatic mode, 4K streams use crisp 2x Retina scaling (1080p-sized interface rendered at full 3840x2160 sharpness) so text is easy to read from the couch, while 1080p and 1440p streams use standard 1x sizing.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            auto
+            @endcode</td>
+    </tr>
+    <tr>
+        <td rowspan="3">Choices</td>
+        <td>auto</td>
+        <td>Use 2x Retina scaling on 4K and wider streams (3200 px and up), and 1x native sizing below 3200 px.</td>
+    </tr>
+    <tr>
+        <td>hidpi</td>
+        <td>Use 2x Retina scaling for every even stream resolution from 1920x1080 upward.</td>
+    </tr>
+    <tr>
+        <td>native</td>
+        <td>Use 1x native sizing where macOS logical points match pixel resolution directly.</td>
+    </tr>
+</table>
+
+### macos_blank_builtin_display
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            On MacBooks, dim the built-in laptop screen backlight to black while you are actively streaming to a virtual or external TV screen, and restore your exact previous brightness as soon as the stream stops (including automatic recovery on startup if the Mac or app ever quits unexpectedly). Never dims the screen if no second or virtual display is active.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            macos_blank_builtin_display = enabled
+            @endcode</td>
+    </tr>
+</table>
+
 ## Network
 
 ### upnp

@@ -1,5 +1,24 @@
 # macos specific target definitions
 
+find_program(SWIFTC_EXECUTABLE swiftc REQUIRED)
+set(TVSCREEN_BINARY "${CMAKE_BINARY_DIR}/tvscreen")
+add_custom_command(
+        OUTPUT "${TVSCREEN_BINARY}"
+        COMMAND "${CMAKE_COMMAND}" -E env "TMPDIR=/tmp"
+                "${SWIFTC_EXECUTABLE}" -O
+                -module-cache-path "${CMAKE_BINARY_DIR}/swift-module-cache"
+                -import-objc-header "${PROJECT_SOURCE_DIR}/tools/tvscreen/CGVirtualDisplay.h"
+                "${PROJECT_SOURCE_DIR}/tools/tvscreen/main.swift"
+                -framework AppKit
+                -framework CoreGraphics
+                -o "${TVSCREEN_BINARY}"
+        DEPENDS
+                "${PROJECT_SOURCE_DIR}/tools/tvscreen/CGVirtualDisplay.h"
+                "${PROJECT_SOURCE_DIR}/tools/tvscreen/main.swift"
+        COMMENT "Compiling standalone tvscreen CLI"
+        VERBATIM)
+add_custom_target(tvscreen_cli ALL DEPENDS "${TVSCREEN_BINARY}")
+
 if (SUNSHINE_BUILD_HOMEBREW)
     target_link_options(sunshine PRIVATE LINKER:-sectcreate,__TEXT,__info_plist,${APPLE_PLIST_FILE})
 else()
@@ -22,8 +41,11 @@ else()
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                     "${PROJECT_SOURCE_DIR}/src_assets/macos/build/sunshine.icns"
                     "${_bundle_resources_dir}/sunshine.icns"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "${TVSCREEN_BINARY}"
+                    "${_bundle_resources_dir}/tvscreen"
             VERBATIM)
-    add_dependencies(sunshine_bundle_resources web-ui)
+    add_dependencies(sunshine_bundle_resources web-ui tvscreen_cli)
     add_dependencies(sunshine sunshine_bundle_resources)
 endif()
 

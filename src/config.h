@@ -259,6 +259,19 @@ namespace config {
 
     int max_bitrate;  ///< Maximum bitrate ceiling in kbps for bitrate requested from the client.
     double minimum_fps_target;  ///< Lowest framerate that will be used when streaming. Range 0-1000, 0 = half of client's requested framerate.
+
+    /**
+     * @brief Logical Retina UI scaling policy for Sunshine's automatic macOS virtual TV display.
+     */
+    enum class virtual_display_scale_e {
+      automatic,  ///< Use 2x Retina HiDPI for even resolutions >= 3200 wide (e.g. 4K -> 1080p UI), 1x below.
+      hidpi,  ///< Force 2x Retina HiDPI for any even resolution >= 1920x1080.
+      native  ///< Force 1x native logical points equal to pixel dimensions.
+    };
+
+    bool macos_virtual_display;  ///< Automatically create and tear down a macOS CGVirtualDisplay matched to Moonlight streams.
+    virtual_display_scale_e macos_virtual_display_scale;  ///< Scaling policy for Sunshine's automatic macOS virtual TV display.
+    bool macos_blank_builtin_display;  ///< Dim the built-in MacBook display backlight to 0 while streaming on a virtual or external display.
   };
 
   /**

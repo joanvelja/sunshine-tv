@@ -37,6 +37,8 @@
 #endif
 
 #ifdef __APPLE__
+  #include "src/platform/macos/virtual_display.h"
+
   #include <display_device/macos/display_power.h>
   #include <display_device/macos/mac_api_layer.h>
   #include <display_device/macos/mac_display_device.h>
@@ -843,7 +845,13 @@ namespace display_device {
      * @brief Reverts the configuration based on the provided option.
      * @note This is function does not lock mutex.
      */
-    void revert_configuration_unlocked(const revert_option_e option) {
+    void revert_configuration_unlocked(const revert_option_e option, [[maybe_unused]] const bool teardown_virtual = true) {
+#ifdef __APPLE__
+      if (teardown_virtual) {
+        platf::restore_builtin_display_brightness();
+        platf::teardown_virtual_display();
+      }
+#endif
       if (!DD_DATA.sm_instance) {
         // Platform is not supported, nothing to do.
         return;
@@ -871,6 +879,9 @@ namespace display_device {
 
   std::unique_ptr<platf::deinit_t> init(const std::filesystem::path &persistence_filepath, const config::video_t &video_config) {
     std::lock_guard lock {DD_DATA.mutex};
+#ifdef __APPLE__
+    platf::recover_stale_builtin_brightness();
+#endif
     // We can support re-init without any issues, however we should make sure to clean up first!
     revert_configuration_unlocked(revert_option_e::try_once);
     DD_DATA.config_revert_delay = video_config.dd.config_revert_delay;
@@ -952,6 +963,9 @@ namespace display_device {
   }
 
   void configure_display(const config::video_t &video_config, const rtsp_stream::launch_session_t &session) {
+#ifdef __APPLE__
+    (void) platf::prepare_virtual_display(video_config, session);
+#endif
     const auto result {parse_configuration(video_config, session)};
     if (const auto *parsed_config {std::get_if<SingleDisplayConfiguration>(&result)}; parsed_config) {
       configure_display(*parsed_config);
@@ -960,7 +974,8 @@ namespace display_device {
 
     if (const auto *disabled {std::get_if<configuration_disabled_tag_t>(&result)}; disabled) {
       BOOST_LOG(info) << "Display device configuration is disabled. Reverting any active display device configuration.";
-      revert_configuration();
+      std::lock_guard lock {DD_DATA.mutex};
+      revert_configuration_unlocked(revert_option_e::try_indefinitely_with_delay, false);
       return;
     }
 

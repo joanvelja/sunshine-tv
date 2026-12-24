@@ -754,6 +754,32 @@ namespace config {
 
       return output;
     }
+
+    /**
+     * @brief Parse the scaling policy for Sunshine's macOS virtual TV display.
+     *
+     * @param scale Configured scaling string (`auto`, `hidpi`, or `native`).
+     * @param current Scaling policy currently in effect, preserved on unknown input.
+     * @return Parsed scaling enum value.
+     */
+    video_t::virtual_display_scale_e virtual_display_scale_from_view(
+      const std::string_view value,
+      video_t::virtual_display_scale_e current
+    ) {
+      if (value == "auto"sv || value == "automatic"sv) {
+        return video_t::virtual_display_scale_e::automatic;
+      }
+      if (value == "hidpi"sv) {
+        return video_t::virtual_display_scale_e::hidpi;
+      }
+      if (value == "native"sv) {
+        return video_t::virtual_display_scale_e::native;
+      }
+
+      BOOST_LOG(error) << "config: macos_virtual_display_scale = '"sv << value
+                       << "' is not one of auto, hidpi, native; keeping the current value"sv;
+      return current;
+    }
   }  // namespace dd
 
   /**
@@ -848,7 +874,10 @@ namespace config {
     },  // display_device
 
     0,  // max_bitrate
-    0  // minimum_fps_target (0 = framerate)
+    0,  // minimum_fps_target (0 = framerate)
+    true,  // macos_virtual_display
+    video_t::virtual_display_scale_e::automatic,  // macos_virtual_display_scale
+    true  // macos_blank_builtin_display
   };
 
   /**
@@ -1919,6 +1948,11 @@ namespace config {
 
     int_f(vars, "max_bitrate", video.max_bitrate);
     double_between_f(vars, "minimum_fps_target", video.minimum_fps_target, {0.0, 1000.0});
+    bool_f(vars, "macos_virtual_display", video.macos_virtual_display);
+    generic_f(vars, "macos_virtual_display_scale", video.macos_virtual_display_scale, [](const std::string_view &v) {
+      return dd::virtual_display_scale_from_view(v, video.macos_virtual_display_scale);
+    });
+    bool_f(vars, "macos_blank_builtin_display", video.macos_blank_builtin_display);
 
     path_f(vars, "pkey", nvhttp.pkey);
     path_f(vars, "cert", nvhttp.cert);
