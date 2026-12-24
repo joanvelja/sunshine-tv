@@ -54,6 +54,10 @@ qt6_deploy_runtime_dependencies(
             DESTINATION "${MAC_BUNDLE_RESOURCES}"
             COMPONENT Runtime)
 
+    install(PROGRAMS "${CMAKE_BINARY_DIR}/tvscreen"
+            DESTINATION "${MAC_BUNDLE_RESOURCES}"
+            COMPONENT Runtime)
+
     # macOS-specific assets (apps.json, etc.)
     install(DIRECTORY "${SUNSHINE_SOURCE_ASSETS_DIR}/macos/assets/"
             DESTINATION "${MAC_BUNDLE_RESOURCES}/assets"
@@ -95,40 +99,63 @@ qt6_deploy_runtime_dependencies(
             message(FATAL_ERROR \"codesign failed to remove existing signatures\")
         endif()
 
-        # SHOULD_SIGN is set only when publish_release is true or when manually building
-        if(\"\$ENV{SHOULD_SIGN}\" STREQUAL \"true\")
-          # Sign bundled frameworks and plugins before signing the app itself.
+        # Sign by default on macOS (arm64 kills unsigned bundles after --remove-signature)
+        # unless SHOULD_SIGN is explicitly set to \"false\".
+        set(_should_sign \"\$ENV{SHOULD_SIGN}\")
+        if(\"\${_should_sign}\" STREQUAL \"\")
+            set(_should_sign \"true\")
+        endif()
+
+        if(\"\${_should_sign}\" STREQUAL \"true\")
+          set(_sign_id \"${APPLE_CODESIGN_IDENTITY}\")
+          if(\"\${_sign_id}\" STREQUAL \"\")
+              set(_sign_id \"\$ENV{APPLE_CODESIGN_IDENTITY}\")
+          endif()
+          if(\"\${_sign_id}\" STREQUAL \"\")
+              set(_sign_id \"-\")
+          endif()
+
+          set(_extra_sign_flags \"\")
+          if(NOT \"\${_sign_id}\" STREQUAL \"-\" AND NOT \"\$ENV{APPLE_CODESIGN_LOCAL}\" STREQUAL \"true\")
+              list(APPEND _extra_sign_flags --timestamp --options=runtime)
+          endif()
+
+          # Sign bundled frameworks, plugins, and helper binaries before signing the app itself.
           set(_fw_dir \"\${_app}/Contents/Frameworks\")
+          set(_sign_items \"\")
           if(EXISTS \"\${_fw_dir}\")
               # Framework bundles are top-level directories.
               file(GLOB _framework_items
                   LIST_DIRECTORIES true
                   \"\${_fw_dir}/*.framework\"
               )
-              # Recursively collect only library files.
-              file(GLOB_RECURSE _sign_items
+              # Recursively collect library files.
+              file(GLOB_RECURSE _dylib_items
                   \"\${_fw_dir}/*.dylib\"
                   \"\${_app}/Contents/PlugIns/*.dylib\"
               )
-              list(APPEND _sign_items \${_framework_items})
-
-              foreach(item IN LISTS _sign_items)
-                  execute_process(COMMAND /usr/bin/codesign --verbose=2
-                      --sign \"${APPLE_CODESIGN_IDENTITY}\" \"\${item}\"
-                      --force --timestamp --options=runtime
-                      RESULT_VARIABLE rc2
-                  )
-                  if(NOT rc2 EQUAL 0)
-                      message(FATAL_ERROR \"codesign failed while signing library: \${item}\")
-                  endif()
-              endforeach()
+              list(APPEND _sign_items \${_dylib_items} \${_framework_items})
           endif()
+          if(EXISTS \"\${_app}/Contents/Resources/tvscreen\")
+              list(APPEND _sign_items \"\${_app}/Contents/Resources/tvscreen\")
+          endif()
+
+          foreach(item IN LISTS _sign_items)
+              execute_process(COMMAND /usr/bin/codesign --verbose=2
+                  --sign \"\${_sign_id}\" \"\${item}\"
+                  --force \${_extra_sign_flags}
+                  RESULT_VARIABLE rc2
+              )
+              if(NOT rc2 EQUAL 0)
+                  message(FATAL_ERROR \"codesign failed while signing bundled item: \${item}\")
+              endif()
+          endforeach()
 
           # Sign the app last
           execute_process(COMMAND /usr/bin/codesign --verbose=2
-              --sign \"${APPLE_CODESIGN_IDENTITY}\" \"\${_app}\"
+              --sign \"\${_sign_id}\" \"\${_app}\"
               --entitlements \"${APPLE_ENTITLEMENTS_FILE}\"
-              --force --timestamp --options=runtime
+              --force \${_extra_sign_flags}
               RESULT_VARIABLE rc3
           )
           if(NOT rc3 EQUAL 0)
