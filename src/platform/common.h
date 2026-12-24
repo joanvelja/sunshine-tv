@@ -81,6 +81,22 @@ namespace nvenc {
 }
 
 namespace platf {
+#ifdef __APPLE__
+  /**
+   * @brief Check that the configured VideoToolbox chroma filter can run on this machine.
+   *
+   * Called before encoders are probed. The `box` filter is always usable. A sharp filter is set up
+   * and run once on the GPU on a synthetic 1080p frame, and the output is checked; if any step
+   * fails, the failure is logged naming `vt_chroma_filter` and probing does not proceed.
+   *
+   * @param filter Configured chroma filter.
+   * @param eotf Configured transfer function for the `sharp_linear` filter.
+   * @param shader_source Metal source to compile; `nullptr` selects the built-in sharp YUV shader.
+   * @return Whether encoding can proceed with this filter.
+   */
+  bool sharp_yuv_usable(config::vt::chroma_filter_e filter, config::vt::sharp_eotf_e eotf, const char *shader_source = nullptr);
+#endif
+
   // Limited by bits in activeGamepadMask
   constexpr auto MAX_GAMEPADS = 16;  ///< Maximum number of simultaneously tracked gamepads.
 

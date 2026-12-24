@@ -33,6 +33,27 @@ namespace config {
     std::string ffmpeg_preset_from_quality(int quality_preset);
   }  // namespace nv
 
+  namespace vt {
+    /**
+     * @brief Chroma filter used when SDR RGB capture is converted to 4:2:0 for VideoToolbox.
+     */
+    enum class chroma_filter_e : int {
+      box = 0,  ///< 2x2 chroma average on the CPU (vImage).
+      sharp = 1,  ///< Sharp YUV on the GPU (Metal), gamma-domain objective (default).
+      sharp_linear = 2,  ///< Sharp YUV on the GPU (Metal), linear-light objective.
+    };
+
+    /**
+     * @brief Transfer function the `sharp_linear` chroma filter linearizes with; the `sharp_eotf` option.
+     */
+    enum class sharp_eotf_e : int {
+      srgb = 0,  ///< IEC 61966-2-1 sRGB EOTF.
+      gamma22 = 1,  ///< Pure power 2.2.
+      gamma24 = 2,  ///< Pure power 2.4.
+      bt709 = 3,  ///< BT.709 OETF inverse (libwebp's SharpYUV curve).
+    };
+  }  // namespace vt
+
   // Valid range for the packetsize limit
   constexpr int PACKETSIZE_MIN = 200;  ///< Lowest accepted configured packet size in bytes.
   constexpr int PACKETSIZE_MAX = 65535;  ///< Highest accepted configured packet size in bytes.
@@ -130,6 +151,8 @@ namespace config {
     struct {
       int vt_realtime;  ///< Whether VideoToolbox uses realtime encoding mode.
       int vt_coder;  ///< VideoToolbox entropy-coding mode.
+      int vt_chroma_filter;  ///< Chroma filter for SDR RGB capture; a `vt::chroma_filter_e` value.
+      int sharp_eotf;  ///< Transfer function for the `sharp_linear` filter; a `vt::sharp_eotf_e` value.
     } vt;  ///< VideoToolbox encoder options.
 
     struct {

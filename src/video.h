@@ -890,6 +890,17 @@ namespace video {
    */
   int probe_encoders();
 
+  /**
+   * @brief Whether the VideoToolbox chroma filter must be checked before probing encoders.
+   *
+   * The `vt_chroma_filter` option only affects VideoToolbox, so an explicit choice of another
+   * encoder (such as `software`) is not gated by it.
+   *
+   * @param encoder The `encoder` option: empty for automatic selection, otherwise an encoder name.
+   * @return Whether VideoToolbox is a candidate and the gate applies.
+   */
+  bool chroma_filter_gate_applies(std::string_view encoder);
+
   // Several NTSC standard refresh rates are hardcoded here, because their
   // true rate requires a denominator of 1001. ffmpeg's av_d2q() would assume it could
   // reduce 29.97 to 2997/100 but this would be slightly wrong. We also include

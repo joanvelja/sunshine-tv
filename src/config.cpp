@@ -549,6 +549,56 @@ namespace config {
       return 1;
     }
 
+    /**
+     * @brief Parse the VideoToolbox chroma filter selector.
+     *
+     * An unknown name is rejected with an error log while preserving the current value, so a
+     * configuration typo never silently selects a different filter.
+     *
+     * @param filter Filter name: `box`, `sharp`, or `sharp_linear`.
+     * @param current Value in effect before parsing.
+     * @return Parsed enum value, or `current` when the text is unknown.
+     */
+    int chroma_filter_from_view(const std::string_view &filter, int current) {
+      if (filter == "box"sv) {
+        return static_cast<int>(chroma_filter_e::box);
+      }
+      if (filter == "sharp"sv) {
+        return static_cast<int>(chroma_filter_e::sharp);
+      }
+      if (filter == "sharp_linear"sv) {
+        return static_cast<int>(chroma_filter_e::sharp_linear);
+      }
+
+      BOOST_LOG(error) << "config: vt_chroma_filter = '"sv << filter << "' is not one of box, sharp, sharp_linear; keeping the current value"sv;
+      return current;
+    }
+
+    /**
+     * @brief Parse the transfer function of the `sharp_linear` chroma filter.
+     *
+     * @param eotf Transfer function name: `srgb`, `gamma22`, `gamma24`, or `bt709`.
+     * @param current Value in effect before parsing.
+     * @return Parsed enum value, or `current` when the text is unknown.
+     */
+    int sharp_eotf_from_view(const std::string_view &eotf, int current) {
+      if (eotf == "srgb"sv) {
+        return static_cast<int>(sharp_eotf_e::srgb);
+      }
+      if (eotf == "gamma22"sv) {
+        return static_cast<int>(sharp_eotf_e::gamma22);
+      }
+      if (eotf == "gamma24"sv) {
+        return static_cast<int>(sharp_eotf_e::gamma24);
+      }
+      if (eotf == "bt709"sv) {
+        return static_cast<int>(sharp_eotf_e::bt709);
+      }
+
+      BOOST_LOG(error) << "config: sharp_eotf = '"sv << eotf << "' is not one of srgb, gamma22, gamma24, bt709; keeping the current value"sv;
+      return current;
+    }
+
   }  // namespace vt
 
   namespace sw {
@@ -759,6 +809,8 @@ namespace config {
     {
       1,
       -1,
+      static_cast<int>(vt::chroma_filter_e::sharp),
+      static_cast<int>(vt::sharp_eotf_e::srgb),
     },  // vt
 
     {
@@ -1805,6 +1857,12 @@ namespace config {
 
     int_f(vars, "vt_coder", video.vt.vt_coder, vt::coder_from_view);
     int_f(vars, "vt_realtime", video.vt.vt_realtime, vt::rt_from_view);
+    int_f(vars, "vt_chroma_filter", video.vt.vt_chroma_filter, [](const std::string_view &v) {
+      return vt::chroma_filter_from_view(v, video.vt.vt_chroma_filter);
+    });
+    int_f(vars, "sharp_eotf", video.vt.sharp_eotf, [](const std::string_view &v) {
+      return vt::sharp_eotf_from_view(v, video.vt.sharp_eotf);
+    });
 
     std::string vaapi_quality;
     string_f(vars, "vaapi_quality", vaapi_quality);

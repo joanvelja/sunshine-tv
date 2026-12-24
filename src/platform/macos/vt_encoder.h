@@ -21,9 +21,37 @@
 #include <CoreMedia/CoreMedia.h>
 
 // local includes
+#include "src/config.h"
 #include "src/platform/common.h"
+#include "src/video_colorspace.h"
 
 namespace platf::vt {
+  /**
+   * @brief Select the capture pixel format matching the negotiated colorspace and chroma filter.
+   *
+   * Canonical HDR10 (`bt2020`) captures directly in 10-bit `x420` for zero-copy encoding.
+   * SDR 8-bit captures `32BGRA` for GPU Sharp-YUV or CPU `vImage` 2x2 box subsampling; SDR 10-bit
+   * captures `l10r` (or `32BGRA` on capture backends without `l10r`) when a GPU Sharp-YUV filter
+   * is active, and `x420`/`xf20` when `box` is selected.
+   *
+   * @param colorspace Negotiated Sunshine colorspace.
+   * @param filter Configured VideoToolbox chroma filter.
+   * @param allow_10bit_rgb Whether the capture backend supports `kCVPixelFormatType_ARGB2101010LEPacked`.
+   * @return CoreVideo pixel format (`OSType`) to request from capture.
+   */
+  OSType preferred_capture_pixel_format(
+    const video::sunshine_colorspace_t &colorspace,
+    config::vt::chroma_filter_e filter,
+    bool allow_10bit_rgb = true
+  );
+
+  /**
+   * @brief Select the bi-planar 4:2:0 target pixel format fed to `VTCompressionSession`.
+   *
+   * @param colorspace Negotiated Sunshine colorspace.
+   * @return `420v`, `420f`, `x420`, or `xf20` matching `colorspace.bit_depth` and `colorspace.full_range`.
+   */
+  OSType target_yuv_pixel_format(const video::sunshine_colorspace_t &colorspace);
   /**
    * @brief Callback that resizes the capture output to the encoder resolution.
    */
@@ -156,9 +184,17 @@ namespace platf::vt {
    * @param pix_fmt Sunshine pixel format to capture and encode.
    * @param resolution_fn Callback that resizes the capture output.
    * @param pixel_format_fn Callback that selects the capture pixel format; invoked before capture starts.
+   * @param allow_10bit_rgb Whether the capture backend supports 10-bit `l10r` RGB capture.
+   * @param shader_source Optional Metal shader override used by unit tests to exercise GPU failure handling.
    * @return Constructed encode device object, or null on failure.
    */
-  std::unique_ptr<vt_encode_device_t> make_encode_device(pix_fmt_e pix_fmt, resolution_fn_t resolution_fn, const pixel_format_fn_t &pixel_format_fn);
+  std::unique_ptr<vt_encode_device_t> make_encode_device(
+    pix_fmt_e pix_fmt,
+    resolution_fn_t resolution_fn,
+    const pixel_format_fn_t &pixel_format_fn,
+    bool allow_10bit_rgb = true,
+    const char *shader_source = nullptr
+  );
 
   /**
    * @brief Tracks the frames a compression session has in flight and decides which outputs reach the client.

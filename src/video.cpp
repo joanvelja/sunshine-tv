@@ -78,6 +78,31 @@ namespace video {
 #endif
   }
 
+  bool chroma_filter_gate_applies(std::string_view encoder) {
+    return encoder.empty() || encoder == "videotoolbox"sv;
+  }
+
+  namespace {
+    /**
+     * @brief Check platform requirements the user configured before probing encoders.
+     *
+     * @return `true` when encoder probing may proceed.
+     */
+    bool configured_features_usable() {
+#ifdef __APPLE__
+      if (!chroma_filter_gate_applies(config::video.encoder)) {
+        return true;
+      }
+      return platf::sharp_yuv_usable(
+        static_cast<config::vt::chroma_filter_e>(config::video.vt.vt_chroma_filter),
+        static_cast<config::vt::sharp_eotf_e>(config::video.vt.sharp_eotf)
+      );
+#else
+      return true;
+#endif
+    }
+  }  // namespace
+
   namespace {
     /**
      * @brief Identify the legacy video formats supported for compatibility clients.
@@ -3695,7 +3720,7 @@ namespace video {
   }
 
   int probe_encoders() {
-    if (!allow_encoder_probing(display_device::enumerate_devices())) {
+    if (!allow_encoder_probing(display_device::enumerate_devices()) || !configured_features_usable()) {
       // Error already logged
       return -1;
     }

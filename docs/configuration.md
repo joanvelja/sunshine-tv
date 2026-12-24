@@ -3642,6 +3642,89 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### vt_chroma_filter
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            How 8-bit and 10-bit SDR frames are reduced to 4:2:0 chroma before VideoToolbox encodes them.
+            The sharp filters run on the GPU and keep more of the color of thin lines and desktop text,
+            at the cost of a subtle darker halo next to bright colored strokes.
+            @note{This option only applies when using macOS.}
+            @note{If the GPU setup fails, encoder probing fails and Sunshine does not stream; it does not fall back to the box filter or to another encoder.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            sharp
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            vt_chroma_filter = sharp
+            @endcode</td>
+    </tr>
+    <tr>
+        <td rowspan="3">Choices</td>
+        <td>box</td>
+        <td>average each 2x2 block of chroma on the CPU</td>
+    </tr>
+    <tr>
+        <td>sharp</td>
+        <td>sharp YUV on the GPU, optimized in the gamma domain (default, smaller halo)</td>
+    </tr>
+    <tr>
+        <td>sharp_linear</td>
+        <td>sharp YUV on the GPU, optimized in linear light (more color, larger halo)</td>
+    </tr>
+</table>
+
+### sharp_eotf
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            The transfer function the sharp_linear chroma filter linearizes with. It should match the
+            curve the viewer's display applies, so the filter balances luma against chroma in the
+            light the viewer sees; sRGB is right for desktop content and most Smart TVs.
+            @note{This option only applies when using macOS with vt_chroma_filter = sharp_linear.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            srgb
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            sharp_eotf = srgb
+            @endcode</td>
+    </tr>
+    <tr>
+        <td rowspan="4">Choices</td>
+        <td>srgb</td>
+        <td>IEC 61966-2-1 sRGB</td>
+    </tr>
+    <tr>
+        <td>gamma22</td>
+        <td>pure power 2.2</td>
+    </tr>
+    <tr>
+        <td>gamma24</td>
+        <td>pure power 2.4</td>
+    </tr>
+    <tr>
+        <td>bt709</td>
+        <td>BT.709 OETF inverse (libwebp's SharpYUV behavior)</td>
+    </tr>
+</table>
+
 ## VA-API Encoder
 
 ### vaapi_blbrc

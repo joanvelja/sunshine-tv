@@ -26,6 +26,7 @@
 // local includes
 #include "src/logging.h"
 #include "src/platform/macos/av_img_t.h"
+#include "src/platform/macos/sharp_yuv.h"
 #include "src/platform/macos/vt_encoder.h"
 #include "src/utility.h"
 #include "src/video.h"
@@ -781,21 +782,34 @@ namespace {
   public:
     ~vt_encode_device() override {
       clear_retained_frames();
+      reset_chroma_converter();
     }
 
     /**
-     * @brief Bind the device to the capture display and select the capture pixel format.
+     * @brief Bind the device to the capture display and select the initial capture pixel format.
      *
      * @param pix_fmt Sunshine pixel format to capture and encode.
      * @param resolution_fn Callback that resizes the capture output.
      * @param pixel_format_fn Callback that selects the capture pixel format.
+     * @param allow_10bit_rgb Whether the capture backend accepts 10-bit `l10r` RGB capture.
+     * @param shader_source Optional Metal shader override for unit testing.
      * @return 0 on success.
      */
-    int init(platf::pix_fmt_e pix_fmt, platf::vt::resolution_fn_t resolution_fn, const platf::vt::pixel_format_fn_t &pixel_format_fn) {
+    int init(
+      platf::pix_fmt_e pix_fmt,
+      platf::vt::resolution_fn_t resolution_fn,
+      platf::vt::pixel_format_fn_t pixel_format_fn,
+      bool allow_10bit_rgb,
+      const char *shader_source
+    ) {
       this->resolution_fn = std::move(resolution_fn);
+      this->pixel_format_fn = std::move(pixel_format_fn);
+      this->allow_10bit_rgb = allow_10bit_rgb;
+      this->sharp_shader_source = shader_source;
       target_pixel_format = pix_fmt == platf::pix_fmt_e::p010 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-      // Must happen before capture starts; the capture backend snapshots it when the stream is created
-      pixel_format_fn(target_pixel_format);
+      const OSType initial_capture_format = pix_fmt == platf::pix_fmt_e::p010 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_32BGRA;
+      // Must happen before capture starts; init_encoder() refines this once the full colorspace is known.
+      this->pixel_format_fn(initial_capture_format);
       return 0;
     }
 
@@ -815,8 +829,47 @@ namespace {
 
       clear_retained_frames();
       pixel_converter.reset();
+      reset_chroma_converter();
+
       target_colorspace = colorspace;
+      target_pixel_format = platf::vt::target_yuv_pixel_format(colorspace);
+      encoder_width = client_config.width;
+      encoder_height = client_config.height;
+
+      const auto filter = static_cast<config::vt::chroma_filter_e>(config::video.vt.vt_chroma_filter);
+      const auto eotf = static_cast<config::vt::sharp_eotf_e>(config::video.vt.sharp_eotf);
+      active_chroma_filter = filter;
+
       resolution_fn(client_config.width, client_config.height);
+      if (pixel_format_fn) {
+        pixel_format_fn(platf::vt::preferred_capture_pixel_format(colorspace, filter, allow_10bit_rgb));
+      }
+
+      if (!video::colorspace_is_hdr(colorspace)) {
+        if (filter == config::vt::chroma_filter_e::box) {
+          if (colorspace.bit_depth == 8) {
+            box_info_ready = platf::make_argb_to_ypcbcr_info(colorspace, box_info) == kvImageNoError;
+            if (!box_info_ready || !ensure_yuv_pool(client_config.width, client_config.height, target_pixel_format)) {
+              BOOST_LOG(error) << "VideoToolbox box chroma converter initialization failed"sv;
+              return false;
+            }
+          }
+        } else {
+          sharp_converter = platf::sharp_yuv_converter_t::create(
+            colorspace,
+            client_config.width,
+            client_config.height,
+            filter,
+            eotf,
+            sharp_shader_source ? sharp_shader_source : platf::sharp_yuv_shader_source
+          );
+          if (!sharp_converter || !ensure_yuv_pool(client_config.width, client_config.height, target_pixel_format)) {
+            BOOST_LOG(error) << "vt_chroma_filter: unable to initialize the Metal sharp chroma filter for this session"sv;
+            sharp_converter.reset();
+            return false;
+          }
+        }
+      }
 
       session = std::make_unique<vt_compression_session_t>();
       const CMVideoCodecType codec = client_config.videoFormat == 1 ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
@@ -834,7 +887,44 @@ namespace {
       }
 
       CVPixelBufferRef src = av_img->pixel_buffer->buf;
-      const bool format_mismatch = target_pixel_format != 0 && CVPixelBufferGetPixelFormatType(src) != target_pixel_format;
+      const auto src_format = CVPixelBufferGetPixelFormatType(src);
+      const bool src_is_rgb = src_format == kCVPixelFormatType_32BGRA || src_format == kCVPixelFormatType_ARGB2101010LEPacked;
+      const bool same_dimensions = static_cast<int>(CVPixelBufferGetWidth(src)) == encoder_width &&
+                                   static_cast<int>(CVPixelBufferGetHeight(src)) == encoder_height;
+
+      if (src_is_rgb && !video::colorspace_is_hdr(target_colorspace) && same_dimensions) {
+        if (active_chroma_filter != config::vt::chroma_filter_e::box) {
+          if (!sharp_converter || !yuv_pool) {
+            return -1;
+          }
+          CVPixelBufferRef dst = allocate_tagged_yuv_buffer();
+          if (!dst) {
+            return -1;
+          }
+          if (sharp_converter->convert(src, dst) != 0) {
+            CVPixelBufferRelease(dst);
+            return -1;
+          }
+          clear_retained_frames();
+          converted_pixel_buffer = cv_pixel_buffer_ptr(dst, CVPixelBufferRelease);
+          return 0;
+        }
+        if (src_format == kCVPixelFormatType_32BGRA && target_colorspace.bit_depth == 8 && box_info_ready && yuv_pool) {
+          CVPixelBufferRef dst = allocate_tagged_yuv_buffer();
+          if (!dst) {
+            return -1;
+          }
+          if (platf::convert_bgra_to_nv12(src, dst, box_info) != 0) {
+            CVPixelBufferRelease(dst);
+            return -1;
+          }
+          clear_retained_frames();
+          converted_pixel_buffer = cv_pixel_buffer_ptr(dst, CVPixelBufferRelease);
+          return 0;
+        }
+      }
+
+      const bool format_mismatch = target_pixel_format != 0 && src_format != target_pixel_format;
       const bool hdr_to_sdr_mismatch = !video::colorspace_is_hdr(target_colorspace) && is_hdr_pixel_buffer(src);
 
       if (format_mismatch || hdr_to_sdr_mismatch) {
@@ -891,9 +981,92 @@ namespace {
       sample_buffer.reset();
     }
 
+    /**
+     * @brief Release pooled destination buffers and SDR chroma filter state.
+     */
+    void reset_chroma_converter() {
+      sharp_converter.reset();
+      box_info_ready = false;
+      if (yuv_pool) {
+        CVPixelBufferPoolRelease(yuv_pool);
+        yuv_pool = nullptr;
+      }
+    }
+
+    /**
+     * @brief Create an IOSurface-backed destination YUV buffer pool for SDR chroma filtering.
+     *
+     * @param width Target width in pixels.
+     * @param height Target height in pixels.
+     * @param format Target bi-planar 4:2:0 CoreVideo pixel format.
+     * @return `true` when `yuv_pool` is ready.
+     */
+    bool ensure_yuv_pool(int width, int height, OSType format) {
+      if (yuv_pool) {
+        CVPixelBufferPoolRelease(yuv_pool);
+        yuv_pool = nullptr;
+      }
+      const int format_int = static_cast<int>(format);
+      CFNumberRef width_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &width);
+      CFNumberRef height_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &height);
+      CFNumberRef format_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &format_int);
+      CFDictionaryRef iosurface = CFDictionaryCreate(kCFAllocatorDefault, nullptr, nullptr, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+      const void *keys[] = {
+        kCVPixelBufferPixelFormatTypeKey,
+        kCVPixelBufferWidthKey,
+        kCVPixelBufferHeightKey,
+        kCVPixelBufferIOSurfacePropertiesKey,
+      };
+      const void *vals[] = {format_num, width_num, height_num, iosurface};
+      CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 4, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+      const auto status = CVPixelBufferPoolCreate(kCFAllocatorDefault, nullptr, attrs, &yuv_pool);
+
+      CFRelease(attrs);
+      CFRelease(iosurface);
+      CFRelease(format_num);
+      CFRelease(height_num);
+      CFRelease(width_num);
+
+      if (status != kCVReturnSuccess || !yuv_pool) {
+        BOOST_LOG(error) << "Unable to create VideoToolbox YUV pixel buffer pool: "sv << status;
+        yuv_pool = nullptr;
+        return false;
+      }
+      return true;
+    }
+
+    /**
+     * @brief Allocate one destination YUV buffer from `yuv_pool` stamped with target colorimetry tags.
+     *
+     * @return Retained pixel buffer, or `nullptr` on pool failure.
+     */
+    CVPixelBufferRef allocate_tagged_yuv_buffer() {
+      CVPixelBufferRef dst = nullptr;
+      if (!yuv_pool || CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, yuv_pool, &dst) != kCVReturnSuccess || !dst) {
+        BOOST_LOG(error) << "Unable to allocate pooled YUV pixel buffer"sv;
+        return nullptr;
+      }
+      const auto tags = colorspace_cv_tags(target_colorspace);
+      CVBufferSetAttachment(dst, kCVImageBufferColorPrimariesKey, tags.primaries, kCVAttachmentMode_ShouldPropagate);
+      CVBufferSetAttachment(dst, kCVImageBufferTransferFunctionKey, tags.transfer, kCVAttachmentMode_ShouldPropagate);
+      CVBufferSetAttachment(dst, kCVImageBufferYCbCrMatrixKey, tags.matrix, kCVAttachmentMode_ShouldPropagate);
+      return dst;
+    }
+
     platf::vt::resolution_fn_t resolution_fn;
+    platf::vt::pixel_format_fn_t pixel_format_fn;
+    bool allow_10bit_rgb = true;
+    const char *sharp_shader_source = nullptr;
+    int encoder_width = 0;
+    int encoder_height = 0;
     OSType target_pixel_format = 0;
     video::sunshine_colorspace_t target_colorspace {};
+    config::vt::chroma_filter_e active_chroma_filter = config::vt::chroma_filter_e::sharp;
+    vImage_ARGBToYpCbCr box_info {};
+    bool box_info_ready = false;
+    std::unique_ptr<platf::sharp_yuv_converter_t> sharp_converter;
+    CVPixelBufferPoolRef yuv_pool = nullptr;
     vt_pixel_converter_t pixel_converter;
     cv_pixel_buffer_ptr converted_pixel_buffer;
     std::optional<SS_HDR_METADATA> hdr_metadata;
@@ -904,6 +1077,30 @@ namespace {
 }  // namespace
 
 namespace platf::vt {
+  OSType target_yuv_pixel_format(const video::sunshine_colorspace_t &colorspace) {
+    if (colorspace.bit_depth == 10) {
+      return colorspace.full_range ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    }
+    return colorspace.full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+  }
+
+  OSType preferred_capture_pixel_format(
+    const video::sunshine_colorspace_t &colorspace,
+    config::vt::chroma_filter_e filter,
+    bool allow_10bit_rgb
+  ) {
+    if (video::colorspace_is_hdr(colorspace)) {
+      return kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    }
+    if (colorspace.bit_depth == 10) {
+      if (filter != config::vt::chroma_filter_e::box) {
+        return allow_10bit_rgb ? kCVPixelFormatType_ARGB2101010LEPacked : kCVPixelFormatType_32BGRA;
+      }
+      return target_yuv_pixel_format(colorspace);
+    }
+    return kCVPixelFormatType_32BGRA;
+  }
+
   bool append_annexb(CMSampleBufferRef sample_buffer, bool idr, std::vector<uint8_t> &out, const hdr_sei_fallback_t *hdr_sei_fallback) {
     constexpr uint8_t start_code[] = {0, 0, 0, 1};
     const auto start_size = out.size();
@@ -1107,14 +1304,20 @@ namespace platf::vt {
     return payload;
   }
 
-  std::unique_ptr<vt_encode_device_t> make_encode_device(pix_fmt_e pix_fmt, resolution_fn_t resolution_fn, const pixel_format_fn_t &pixel_format_fn) {
+  std::unique_ptr<vt_encode_device_t> make_encode_device(
+    pix_fmt_e pix_fmt,
+    resolution_fn_t resolution_fn,
+    const pixel_format_fn_t &pixel_format_fn,
+    bool allow_10bit_rgb,
+    const char *shader_source
+  ) {
     if (pix_fmt != pix_fmt_e::nv12 && pix_fmt != pix_fmt_e::p010) {
       BOOST_LOG(error) << "Unsupported pixel format for the VideoToolbox encoder"sv;
       return nullptr;
     }
 
     auto device = std::make_unique<::vt_encode_device>();
-    if (device->init(pix_fmt, std::move(resolution_fn), pixel_format_fn)) {
+    if (device->init(pix_fmt, std::move(resolution_fn), pixel_format_fn, allow_10bit_rgb, shader_source)) {
       return nullptr;
     }
     return device;

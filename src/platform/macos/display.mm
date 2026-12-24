@@ -58,12 +58,10 @@ namespace platf {
       return display_id;
     }
 
-    OSType videotoolbox_pixel_format(const video::config_t &config, bool is_hdr) {
+    OSType videotoolbox_pixel_format(const video::config_t &config, bool is_hdr, bool allow_10bit_rgb) {
       const auto colorspace {video::colorspace_from_client_config(config, is_hdr)};
-      if (colorspace.bit_depth == 10) {
-        return colorspace.full_range ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
-      }
-      return colorspace.full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+      const auto filter {static_cast<config::vt::chroma_filter_e>(config::video.vt.vt_chroma_filter)};
+      return vt::preferred_capture_pixel_format(colorspace, filter, allow_10bit_rgb);
     }
 
     /**
@@ -450,7 +448,8 @@ namespace platf {
         },
         [capture](int pixel_format) {
           capture.pixelFormat = pixel_format;
-        }
+        },
+        false
       );
     }
   };
@@ -660,7 +659,7 @@ namespace platf {
             const bool hdr_active {want_hdr && display->is_hdr()};
             display->watch_hdr_changes = want_hdr && display_helpers::supports_hdr_capture();
             const auto colorspace {video::colorspace_from_client_config(config, hdr_active)};
-            const auto pixel_format {videotoolbox_pixel_format(config, hdr_active)};
+            const auto pixel_format {videotoolbox_pixel_format(config, hdr_active, true)};
             [display->sc_capture setFrameWidth:config.width frameHeight:config.height];
             display->sc_capture.pixelFormat = pixel_format;
             display->sc_capture.hdrEnabled = hdr_active ? YES : NO;
@@ -709,7 +708,7 @@ namespace platf {
     display->height = display->av_capture.frameHeight;
 
     if (hwdevice_type == platf::mem_type_e::videotoolbox) {
-      const auto pixel_format {videotoolbox_pixel_format(config, false)};
+      const auto pixel_format {videotoolbox_pixel_format(config, false, false)};
       [display->av_capture setFrameWidth:config.width frameHeight:config.height];
       display->av_capture.pixelFormat = pixel_format;
     }
