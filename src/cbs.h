@@ -4,8 +4,13 @@
  */
 #pragma once
 
+// standard includes
+#include <span>
+#include <vector>
+
 // local includes
 #include "utility.h"
+#include "video_colorspace.h"
 
 struct AVPacket;
 struct AVCodecContext;
@@ -60,4 +65,71 @@ namespace cbs {
    * @return `true` when the packet's active SPS advertises VUI parameters.
    */
   bool validate_sps(const AVPacket *packet, int codec_id);
+
+  /**
+   * @brief Decoded low-latency and VUI properties inspected from a raw H.264 or HEVC SPS NAL unit.
+   */
+  struct sps_latency_info_t {
+    bool valid {false};  ///< Whether the SPS NAL parsed cleanly.
+    bool vui_present {false};  ///< Whether `vui_parameters_present_flag` is set.
+    int max_num_reorder {-1};  ///< `vui.max_num_reorder_frames` (H.264) or max `sps_max_num_reorder_pics[i]` (HEVC).
+    int max_dec_buffering {-1};  ///< `vui.max_dec_frame_buffering` (H.264) or `sps_max_dec_pic_buffering_minus1[0] + 1` (HEVC).
+    bool full_range {false};  ///< `vui.video_full_range_flag != 0`.
+    int colour_primaries {0};  ///< `vui.colour_primaries`.
+    int transfer_characteristics {0};  ///< `vui.transfer_characteristics`.
+    int matrix_coefficients {0};  ///< `vui.matrix_coefficients`.
+  };
+
+  /**
+   * @brief Rewrite a raw H.264 SPS NAL unit (without Annex-B start code) for zero-reorder low-latency TV decode.
+   *
+   * Preserves the encoder's `max_num_ref_frames` so multi-reference P-frames remain valid while
+   * stamping `bitstream_restriction_flag = 1`, `max_num_reorder_frames = 0`,
+   * `max_dec_frame_buffering = max(max_num_ref_frames, 1)`, and VUI colorimetry.
+   *
+   * @param sps_nal Raw H.264 SPS NAL bytes starting at the 1-byte NAL header.
+   * @param colorspace Negotiated Sunshine colorspace metadata.
+   * @return Rewritten raw H.264 SPS NAL bytes without start code, or empty on parse/write error.
+   */
+  std::vector<std::uint8_t> rewrite_h264_sps_nal(
+    std::span<const std::uint8_t> sps_nal,
+    const video::sunshine_colorspace_t &colorspace
+  );
+
+  /**
+   * @brief Rewrite raw HEVC VPS and SPS NAL units (without Annex-B start codes) for zero-reorder Smart TV decode.
+   *
+   * Clears `vps_max_num_reorder_pics[i] = 0` and `sps_max_num_reorder_pics[i] = 0` (plus
+   * `max_latency_increase_plus1[i] = 1`, giving `SpsMaxLatencyPictures[i] = 0`) across all
+   * sub-layers, sets `general_profile_compatibility_flag[4] = 1`, and stamps VUI colorimetry and
+   * bitstream restrictions.
+   *
+   * @param vps_nal Raw HEVC VPS NAL bytes starting at the 2-byte NAL header.
+   * @param sps_nal Raw HEVC SPS NAL bytes starting at the 2-byte NAL header.
+   * @param colorspace Negotiated Sunshine colorspace metadata.
+   * @param out_vps_nal Receives rewritten raw HEVC VPS NAL bytes without start code.
+   * @param out_sps_nal Receives rewritten raw HEVC SPS NAL bytes without start code.
+   * @return `true` when both NAL units parsed and serialized cleanly.
+   */
+  bool rewrite_hevc_vps_sps_nals(
+    std::span<const std::uint8_t> vps_nal,
+    std::span<const std::uint8_t> sps_nal,
+    const video::sunshine_colorspace_t &colorspace,
+    std::vector<std::uint8_t> &out_vps_nal,
+    std::vector<std::uint8_t> &out_sps_nal
+  );
+
+  /**
+   * @brief Parse a raw H.264 or HEVC SPS NAL unit (without start code) and report its reorder/VUI metadata.
+   *
+   * @param sps_nal Raw SPS NAL bytes without start code.
+   * @param hevc `true` for HEVC (`AV_CODEC_ID_H265`), `false` for H.264 (`AV_CODEC_ID_H264`).
+   * @param vps_nal Optional raw HEVC VPS NAL bytes prepended so CBS resolves VPS references cleanly.
+   * @return Inspected reorder and VUI properties.
+   */
+  sps_latency_info_t inspect_sps_nal(
+    std::span<const std::uint8_t> sps_nal,
+    bool hevc,
+    std::span<const std::uint8_t> vps_nal = {}
+  );
 }  // namespace cbs

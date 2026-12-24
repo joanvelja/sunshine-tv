@@ -2,7 +2,9 @@
  * @file src/cbs.cpp
  * @brief Definitions for FFmpeg Coded Bitstream API.
  */
+#include <algorithm>
 #include <array>
+#include <cstring>
 extern "C" {
 // lib includes
 #include <libavcodec/avcodec.h>
@@ -132,6 +134,182 @@ namespace cbs {
     return write(cbs_ctx, nal, unit, codec_id);
   }
 
+  namespace {
+    /**
+     * @brief Serialize one decomposed coded bitstream unit into raw NAL bytes without an Annex-B start code.
+     *
+     * @tparam Unit Codec-specific raw unit type (`H264RawSPS`, `H265RawVPS`, `H265RawSPS`).
+     * @param cbs_ctx Initialized coded bitstream writer context.
+     * @param nal NAL unit type number.
+     * @param unit Unit structure to serialize.
+     * @return Raw EBSP NAL bytes without start code, or empty vector on failure.
+     */
+    template<class Unit>
+    std::vector<std::uint8_t> write_raw_nal(cbs::ctx_t &cbs_ctx, std::uint8_t nal, const Unit &unit) {
+      auto content = std::make_unique<Unit>(unit);
+      cbs::frag_t frag;
+      auto err = ff_cbs_insert_unit_content(&frag, -1, nal, content.get(), nullptr);
+      if (err < 0) {
+        std::array<char, AV_ERROR_MAX_STRING_SIZE> err_str {0};
+        BOOST_LOG(error) << "Could not insert raw NAL unit: "sv << av_make_error_string(err_str.data(), AV_ERROR_MAX_STRING_SIZE, err);
+        return {};
+      }
+
+      err = ff_cbs_write_fragment_data(cbs_ctx.get(), &frag);
+      if (err < 0 || frag.nb_units < 1 || !frag.units[0].data || frag.units[0].data_size == 0) {
+        std::array<char, AV_ERROR_MAX_STRING_SIZE> err_str {0};
+        BOOST_LOG(error) << "Could not serialize raw NAL unit: "sv << av_make_error_string(err_str.data(), AV_ERROR_MAX_STRING_SIZE, err);
+        return {};
+      }
+
+      return std::vector<std::uint8_t>(frag.units[0].data, frag.units[0].data + frag.units[0].data_size);
+    }
+
+    /**
+     * @brief Populate low-latency zero-reorder VUI and reference buffering fields on an H.264 SPS.
+     *
+     * @param sps Mutable H.264 SPS copy to update.
+     * @param orig_sps Original H.264 SPS read from the encoder.
+     * @param color_range FFmpeg full/limited color range.
+     * @param color_primaries FFmpeg color primaries.
+     * @param color_trc FFmpeg transfer characteristic.
+     * @param colorspace FFmpeg YCbCr matrix coefficients.
+     * @param requested_refs Explicit encoder reference count when positive, or 0 to preserve `sps.max_num_ref_frames`.
+     */
+    void populate_h264_sps_vui(
+      H264RawSPS &sps,
+      const H264RawSPS &orig_sps,
+      AVColorRange color_range,
+      AVColorPrimaries color_primaries,
+      AVColorTransferCharacteristic color_trc,
+      AVColorSpace colorspace,
+      int requested_refs
+    ) {
+      if (requested_refs > 0) {
+        sps.max_num_ref_frames = std::max<std::uint8_t>(sps.max_num_ref_frames, static_cast<std::uint8_t>(requested_refs));
+      }
+
+      auto &vui = sps.vui;
+      std::memset(&vui, 0, sizeof(vui));
+
+      if (orig_sps.vui_parameters_present_flag) {
+        vui.aspect_ratio_info_present_flag = orig_sps.vui.aspect_ratio_info_present_flag;
+        vui.aspect_ratio_idc = orig_sps.vui.aspect_ratio_idc;
+        vui.sar_width = orig_sps.vui.sar_width;
+        vui.sar_height = orig_sps.vui.sar_height;
+        vui.chroma_loc_info_present_flag = orig_sps.vui.chroma_loc_info_present_flag;
+        vui.chroma_sample_loc_type_top_field = orig_sps.vui.chroma_sample_loc_type_top_field;
+        vui.chroma_sample_loc_type_bottom_field = orig_sps.vui.chroma_sample_loc_type_bottom_field;
+        vui.timing_info_present_flag = orig_sps.vui.timing_info_present_flag;
+        vui.num_units_in_tick = orig_sps.vui.num_units_in_tick;
+        vui.time_scale = orig_sps.vui.time_scale;
+        vui.fixed_frame_rate_flag = orig_sps.vui.fixed_frame_rate_flag;
+      }
+
+      sps.vui_parameters_present_flag = 1;
+      vui.video_format = 5;
+      vui.colour_description_present_flag = 1;
+      vui.video_signal_type_present_flag = 1;
+      vui.video_full_range_flag = color_range == AVCOL_RANGE_JPEG;
+      vui.colour_primaries = color_primaries;
+      vui.transfer_characteristics = color_trc;
+      vui.matrix_coefficients = colorspace;
+
+      vui.low_delay_hrd_flag = 1 - vui.fixed_frame_rate_flag;
+
+      vui.bitstream_restriction_flag = 1;
+      vui.motion_vectors_over_pic_boundaries_flag = 1;
+      vui.log2_max_mv_length_horizontal = 16;
+      vui.log2_max_mv_length_vertical = 16;
+      vui.max_num_reorder_frames = 0;
+      vui.max_dec_frame_buffering = std::max<std::uint8_t>(sps.max_num_ref_frames, 1);
+    }
+
+    /**
+     * @brief Populate low-latency zero-reorder ordering and VUI fields on an HEVC VPS/SPS pair.
+     *
+     * @param vps Mutable HEVC VPS copy to update.
+     * @param sps Mutable HEVC SPS copy to update.
+     * @param orig_sps Original HEVC SPS read from the encoder.
+     * @param color_range FFmpeg full/limited color range.
+     * @param color_primaries FFmpeg color primaries.
+     * @param color_trc FFmpeg transfer characteristic.
+     * @param colorspace FFmpeg YCbCr matrix coefficients.
+     */
+    void populate_hevc_vps_sps_vui(
+      H265RawVPS &vps,
+      H265RawSPS &sps,
+      const H265RawSPS &orig_sps,
+      AVColorRange color_range,
+      AVColorPrimaries color_primaries,
+      AVColorTransferCharacteristic color_trc,
+      AVColorSpace colorspace
+    ) {
+      vps.profile_tier_level.general_profile_compatibility_flag[4] = 1;
+      sps.profile_tier_level.general_profile_compatibility_flag[4] = 1;
+
+      for (std::uint8_t i = 0; i <= vps.vps_max_sub_layers_minus1 && i < HEVC_MAX_SUB_LAYERS; ++i) {
+        vps.vps_max_num_reorder_pics[i] = 0;
+        vps.vps_max_latency_increase_plus1[i] = 1;
+      }
+      for (std::uint8_t i = 0; i <= sps.sps_max_sub_layers_minus1 && i < HEVC_MAX_SUB_LAYERS; ++i) {
+        sps.sps_max_num_reorder_pics[i] = 0;
+        sps.sps_max_latency_increase_plus1[i] = 1;
+      }
+
+      auto &vui = sps.vui;
+      std::memset(&vui, 0, sizeof(vui));
+
+      if (orig_sps.vui_parameters_present_flag) {
+        vui.aspect_ratio_info_present_flag = orig_sps.vui.aspect_ratio_info_present_flag;
+        vui.aspect_ratio_idc = orig_sps.vui.aspect_ratio_idc;
+        vui.sar_width = orig_sps.vui.sar_width;
+        vui.sar_height = orig_sps.vui.sar_height;
+        vui.chroma_loc_info_present_flag = orig_sps.vui.chroma_loc_info_present_flag;
+        vui.chroma_sample_loc_type_top_field = orig_sps.vui.chroma_sample_loc_type_top_field;
+        vui.chroma_sample_loc_type_bottom_field = orig_sps.vui.chroma_sample_loc_type_bottom_field;
+        vui.default_display_window_flag = orig_sps.vui.default_display_window_flag;
+        vui.def_disp_win_left_offset = orig_sps.vui.def_disp_win_left_offset;
+        vui.def_disp_win_right_offset = orig_sps.vui.def_disp_win_right_offset;
+        vui.def_disp_win_top_offset = orig_sps.vui.def_disp_win_top_offset;
+        vui.def_disp_win_bottom_offset = orig_sps.vui.def_disp_win_bottom_offset;
+      }
+
+      sps.vui_parameters_present_flag = 1;
+
+      vui.video_format = 5;
+      vui.colour_description_present_flag = 1;
+      vui.video_signal_type_present_flag = 1;
+      vui.video_full_range_flag = color_range == AVCOL_RANGE_JPEG;
+      vui.colour_primaries = color_primaries;
+      vui.transfer_characteristics = color_trc;
+      vui.matrix_coefficients = colorspace;
+
+      if (vps.vps_timing_info_present_flag) {
+        vui.vui_timing_info_present_flag = 1;
+        vui.vui_num_units_in_tick = vps.vps_num_units_in_tick;
+        vui.vui_time_scale = vps.vps_time_scale;
+        vui.vui_poc_proportional_to_timing_flag = vps.vps_poc_proportional_to_timing_flag;
+        vui.vui_num_ticks_poc_diff_one_minus1 = vps.vps_num_ticks_poc_diff_one_minus1;
+      } else if (orig_sps.vui_parameters_present_flag && orig_sps.vui.vui_timing_info_present_flag) {
+        vui.vui_timing_info_present_flag = 1;
+        vui.vui_num_units_in_tick = orig_sps.vui.vui_num_units_in_tick;
+        vui.vui_time_scale = orig_sps.vui.vui_time_scale;
+        vui.vui_poc_proportional_to_timing_flag = orig_sps.vui.vui_poc_proportional_to_timing_flag;
+        vui.vui_num_ticks_poc_diff_one_minus1 = orig_sps.vui.vui_num_ticks_poc_diff_one_minus1;
+      }
+      vui.vui_hrd_parameters_present_flag = 0;
+
+      vui.bitstream_restriction_flag = 1;
+      vui.motion_vectors_over_pic_boundaries_flag = 1;
+      vui.restricted_ref_pic_lists_flag = 1;
+      vui.max_bytes_per_pic_denom = 0;
+      vui.max_bits_per_min_cu_denom = 0;
+      vui.log2_max_mv_length_horizontal = 15;
+      vui.log2_max_mv_length_vertical = 15;
+    }
+  }  // namespace
+
   /**
    * @brief Build replacement H.264 SPS bytes with Sunshine-required VUI fields.
    */
@@ -155,32 +333,7 @@ namespace cbs {
 
     // This is a very large struct that cannot safely be stored on the stack
     auto sps = std::make_unique<H264RawSPS>(*sps_p);
-
-    if (avctx->refs > 0) {
-      sps->max_num_ref_frames = avctx->refs;
-    }
-
-    sps->vui_parameters_present_flag = 1;
-
-    auto &vui = sps->vui;
-    std::memset(&vui, 0, sizeof(vui));
-
-    vui.video_format = 5;
-    vui.colour_description_present_flag = 1;
-    vui.video_signal_type_present_flag = 1;
-    vui.video_full_range_flag = avctx->color_range == AVCOL_RANGE_JPEG;
-    vui.colour_primaries = avctx->color_primaries;
-    vui.transfer_characteristics = avctx->color_trc;
-    vui.matrix_coefficients = avctx->colorspace;
-
-    vui.low_delay_hrd_flag = 1 - vui.fixed_frame_rate_flag;
-
-    vui.bitstream_restriction_flag = 1;
-    vui.motion_vectors_over_pic_boundaries_flag = 1;
-    vui.log2_max_mv_length_horizontal = 16;
-    vui.log2_max_mv_length_vertical = 16;
-    vui.max_num_reorder_frames = 0;
-    vui.max_dec_frame_buffering = sps->max_num_ref_frames;
+    populate_h264_sps_vui(*sps, *sps_p, avctx->color_range, avctx->color_primaries, avctx->color_trc, avctx->colorspace, avctx->refs);
 
     cbs::ctx_t write_ctx;
     ff_cbs_init(&write_ctx, AV_CODEC_ID_H264, nullptr);
@@ -216,39 +369,7 @@ namespace cbs {
     // These are very large structs that cannot safely be stored on the stack
     auto sps = std::make_unique<H265RawSPS>(*sps_p);
     auto vps = std::make_unique<H265RawVPS>(*vps_p);
-
-    vps->profile_tier_level.general_profile_compatibility_flag[4] = 1;
-    sps->profile_tier_level.general_profile_compatibility_flag[4] = 1;
-
-    auto &vui = sps->vui;
-    std::memset(&vui, 0, sizeof(vui));
-
-    sps->vui_parameters_present_flag = 1;
-
-    // skip sample aspect ratio
-
-    vui.video_format = 5;
-    vui.colour_description_present_flag = 1;
-    vui.video_signal_type_present_flag = 1;
-    vui.video_full_range_flag = avctx->color_range == AVCOL_RANGE_JPEG;
-    vui.colour_primaries = avctx->color_primaries;
-    vui.transfer_characteristics = avctx->color_trc;
-    vui.matrix_coefficients = avctx->colorspace;
-
-    vui.vui_timing_info_present_flag = vps->vps_timing_info_present_flag;
-    vui.vui_num_units_in_tick = vps->vps_num_units_in_tick;
-    vui.vui_time_scale = vps->vps_time_scale;
-    vui.vui_poc_proportional_to_timing_flag = vps->vps_poc_proportional_to_timing_flag;
-    vui.vui_num_ticks_poc_diff_one_minus1 = vps->vps_num_ticks_poc_diff_one_minus1;
-    vui.vui_hrd_parameters_present_flag = 0;
-
-    vui.bitstream_restriction_flag = 1;
-    vui.motion_vectors_over_pic_boundaries_flag = 1;
-    vui.restricted_ref_pic_lists_flag = 1;
-    vui.max_bytes_per_pic_denom = 0;
-    vui.max_bits_per_min_cu_denom = 0;
-    vui.log2_max_mv_length_horizontal = 15;
-    vui.log2_max_mv_length_vertical = 15;
+    populate_hevc_vps_sps_vui(*vps, *sps, *sps_p, avctx->color_range, avctx->color_primaries, avctx->color_trc, avctx->colorspace);
 
     cbs::ctx_t write_ctx;
     ff_cbs_init(&write_ctx, AV_CODEC_ID_H265, nullptr);
@@ -300,5 +421,180 @@ namespace cbs {
     }
 
     return ((CodedBitstreamH265Context *) ctx->priv_data)->active_sps->vui_parameters_present_flag;
+  }
+
+  std::vector<std::uint8_t> rewrite_h264_sps_nal(
+    std::span<const std::uint8_t> sps_nal,
+    const video::sunshine_colorspace_t &colorspace
+  ) {
+    if (sps_nal.empty()) {
+      return {};
+    }
+
+    cbs::ctx_t ctx;
+    if (ff_cbs_init(&ctx, AV_CODEC_ID_H264, nullptr)) {
+      return {};
+    }
+
+    std::vector<std::uint8_t> annexb = {0x00, 0x00, 0x00, 0x01};
+    annexb.insert(annexb.end(), sps_nal.begin(), sps_nal.end());
+
+    cbs::frag_t frag;
+    if (ff_cbs_read(ctx.get(), &frag, nullptr, annexb.data(), annexb.size()) < 0) {
+      return {};
+    }
+
+    const H264RawSPS *orig_sps = nullptr;
+    for (int i = 0; i < frag.nb_units; ++i) {
+      if (frag.units[i].type == H264_NAL_SPS && frag.units[i].content) {
+        orig_sps = static_cast<const H264RawSPS *>(frag.units[i].content);
+        break;
+      }
+    }
+    if (!orig_sps) {
+      return {};
+    }
+
+    const auto av_cs = video::avcodec_colorspace_from_sunshine_colorspace(colorspace);
+    auto sps = std::make_unique<H264RawSPS>(*orig_sps);
+    populate_h264_sps_vui(*sps, *orig_sps, av_cs.range, av_cs.primaries, av_cs.transfer_function, av_cs.matrix, 0);
+
+    cbs::ctx_t write_ctx;
+    if (ff_cbs_init(&write_ctx, AV_CODEC_ID_H264, nullptr)) {
+      return {};
+    }
+    return write_raw_nal(write_ctx, sps->nal_unit_header.nal_unit_type, *sps);
+  }
+
+  bool rewrite_hevc_vps_sps_nals(
+    std::span<const std::uint8_t> vps_nal,
+    std::span<const std::uint8_t> sps_nal,
+    const video::sunshine_colorspace_t &colorspace,
+    std::vector<std::uint8_t> &out_vps_nal,
+    std::vector<std::uint8_t> &out_sps_nal
+  ) {
+    if (vps_nal.empty() || sps_nal.empty()) {
+      return false;
+    }
+
+    cbs::ctx_t ctx;
+    if (ff_cbs_init(&ctx, AV_CODEC_ID_H265, nullptr)) {
+      return false;
+    }
+
+    std::vector<std::uint8_t> annexb = {0x00, 0x00, 0x00, 0x01};
+    annexb.insert(annexb.end(), vps_nal.begin(), vps_nal.end());
+    annexb.insert(annexb.end(), {0x00, 0x00, 0x00, 0x01});
+    annexb.insert(annexb.end(), sps_nal.begin(), sps_nal.end());
+
+    cbs::frag_t frag;
+    if (ff_cbs_read(ctx.get(), &frag, nullptr, annexb.data(), annexb.size()) < 0) {
+      return false;
+    }
+
+    const H265RawVPS *orig_vps = nullptr;
+    const H265RawSPS *orig_sps = nullptr;
+    for (int i = 0; i < frag.nb_units; ++i) {
+      if (frag.units[i].type == HEVC_NAL_VPS && frag.units[i].content && !orig_vps) {
+        orig_vps = static_cast<const H265RawVPS *>(frag.units[i].content);
+      } else if (frag.units[i].type == HEVC_NAL_SPS && frag.units[i].content && !orig_sps) {
+        orig_sps = static_cast<const H265RawSPS *>(frag.units[i].content);
+      }
+    }
+    if (!orig_vps || !orig_sps) {
+      return false;
+    }
+
+    const auto av_cs = video::avcodec_colorspace_from_sunshine_colorspace(colorspace);
+    auto vps = std::make_unique<H265RawVPS>(*orig_vps);
+    auto sps = std::make_unique<H265RawSPS>(*orig_sps);
+    populate_hevc_vps_sps_vui(*vps, *sps, *orig_sps, av_cs.range, av_cs.primaries, av_cs.transfer_function, av_cs.matrix);
+
+    cbs::ctx_t write_ctx;
+    if (ff_cbs_init(&write_ctx, AV_CODEC_ID_H265, nullptr)) {
+      return false;
+    }
+    auto rewritten_vps = write_raw_nal(write_ctx, vps->nal_unit_header.nal_unit_type, *vps);
+    auto rewritten_sps = write_raw_nal(write_ctx, sps->nal_unit_header.nal_unit_type, *sps);
+    if (rewritten_vps.empty() || rewritten_sps.empty()) {
+      return false;
+    }
+
+    out_vps_nal = std::move(rewritten_vps);
+    out_sps_nal = std::move(rewritten_sps);
+    return true;
+  }
+
+  sps_latency_info_t inspect_sps_nal(
+    std::span<const std::uint8_t> sps_nal,
+    bool hevc,
+    std::span<const std::uint8_t> vps_nal
+  ) {
+    sps_latency_info_t info {};
+    if (sps_nal.empty()) {
+      return info;
+    }
+
+    cbs::ctx_t ctx;
+    if (ff_cbs_init(&ctx, hevc ? AV_CODEC_ID_H265 : AV_CODEC_ID_H264, nullptr)) {
+      return info;
+    }
+
+    std::vector<std::uint8_t> annexb;
+    if (hevc && !vps_nal.empty()) {
+      annexb.insert(annexb.end(), {0x00, 0x00, 0x00, 0x01});
+      annexb.insert(annexb.end(), vps_nal.begin(), vps_nal.end());
+    }
+    annexb.insert(annexb.end(), {0x00, 0x00, 0x00, 0x01});
+    annexb.insert(annexb.end(), sps_nal.begin(), sps_nal.end());
+
+    cbs::frag_t frag;
+    if (ff_cbs_read(ctx.get(), &frag, nullptr, annexb.data(), annexb.size()) < 0) {
+      return info;
+    }
+
+    if (!hevc) {
+      for (int i = 0; i < frag.nb_units; ++i) {
+        if (frag.units[i].type == H264_NAL_SPS && frag.units[i].content) {
+          const auto *sps = static_cast<const H264RawSPS *>(frag.units[i].content);
+          info.valid = true;
+          info.vui_present = sps->vui_parameters_present_flag != 0;
+          if (info.vui_present) {
+            info.full_range = sps->vui.video_full_range_flag != 0;
+            info.colour_primaries = sps->vui.colour_primaries;
+            info.transfer_characteristics = sps->vui.transfer_characteristics;
+            info.matrix_coefficients = sps->vui.matrix_coefficients;
+            if (sps->vui.bitstream_restriction_flag) {
+              info.max_num_reorder = sps->vui.max_num_reorder_frames;
+              info.max_dec_buffering = sps->vui.max_dec_frame_buffering;
+            }
+          }
+          return info;
+        }
+      }
+      return info;
+    }
+
+    for (int i = 0; i < frag.nb_units; ++i) {
+      if (frag.units[i].type == HEVC_NAL_SPS && frag.units[i].content) {
+        const auto *sps = static_cast<const H265RawSPS *>(frag.units[i].content);
+        info.valid = true;
+        info.vui_present = sps->vui_parameters_present_flag != 0;
+        int max_reorder = 0;
+        for (std::uint8_t layer = 0; layer <= sps->sps_max_sub_layers_minus1 && layer < HEVC_MAX_SUB_LAYERS; ++layer) {
+          max_reorder = std::max<int>(max_reorder, sps->sps_max_num_reorder_pics[layer]);
+        }
+        info.max_num_reorder = max_reorder;
+        info.max_dec_buffering = static_cast<int>(sps->sps_max_dec_pic_buffering_minus1[0]) + 1;
+        if (info.vui_present) {
+          info.full_range = sps->vui.video_full_range_flag != 0;
+          info.colour_primaries = sps->vui.colour_primaries;
+          info.transfer_characteristics = sps->vui.transfer_characteristics;
+          info.matrix_coefficients = sps->vui.matrix_coefficients;
+        }
+        return info;
+      }
+    }
+    return info;
   }
 }  // namespace cbs

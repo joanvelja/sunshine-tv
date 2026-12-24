@@ -24,6 +24,7 @@
 #include <VideoToolbox/VideoToolbox.h>
 
 // local includes
+#include "src/cbs.h"
 #include "src/logging.h"
 #include "src/platform/macos/av_img_t.h"
 #include "src/platform/macos/sharp_yuv.h"
@@ -480,6 +481,9 @@ namespace {
     ) {
       width = config.width;
       height = config.height;
+      session_colorspace = colorspace;
+      cached_ps_format = nullptr;
+      cached_parameter_sets.clear();
 
 #if defined(__arm64__) || defined(__aarch64__)
       constexpr bool arm64 = true;
@@ -503,8 +507,10 @@ namespace {
         if (low_latency) {
           // Low-latency H.264 sessions mark pictures as long-term references by default; some
           // client hardware decoders mishandle that and freeze, so keep to short-term references.
-          // The standard encoder does not use long-term references and rejects the property.
           set_property(kVTCompressionPropertyKey_EnableLTR, kCFBooleanFalse, "EnableLTR"sv);
+        } else {
+          // Best-effort disable without noisy warning if rejected by standard rate control.
+          (void) VTSessionSetProperty(session, kVTCompressionPropertyKey_EnableLTR, kCFBooleanFalse);
         }
         if (const auto entropy_mode = platf::vt::h264_entropy_mode(config::video.vt.vt_coder)) {
           set_property(kVTCompressionPropertyKey_H264EntropyMode, entropy_mode, "H264EntropyMode"sv);
@@ -661,7 +667,22 @@ namespace {
       }
       last_format = format;
 
-      if (!platf::vt::append_annexb(sample_buffer, output.idr, output.data, &applied_hdr_sei)) {
+      const std::vector<std::vector<std::uint8_t>> *ps_override = nullptr;
+      if (output.idr && format) {
+        if (format != cached_ps_format) {
+          cached_parameter_sets.clear();
+          if (platf::vt::build_low_latency_parameter_sets(format, session_colorspace, cached_parameter_sets)) {
+            cached_ps_format = format;
+          } else {
+            cached_ps_format = nullptr;
+          }
+        }
+        if (!cached_parameter_sets.empty()) {
+          ps_override = &cached_parameter_sets;
+        }
+      }
+
+      if (!platf::vt::append_annexb(sample_buffer, output.idr, output.data, &applied_hdr_sei, ps_override)) {
         return std::nullopt;
       }
       frame_size_logger.collect_and_log(output.data.size() / 1000.);
@@ -767,12 +788,15 @@ namespace {
     int width = 0;
     int height = 0;
     int timescale = 60;  ///< Session frames per second; frame indices are stamped on this timeline.
+    video::sunshine_colorspace_t session_colorspace {};  ///< Negotiated stream colorspace for SPS VUI rewriting.
     platf::vt::hdr_sei_fallback_t applied_hdr_sei {};  ///< HDR10 SEI payloads accepted by the session for IDR fallback.
 
     std::unique_ptr<platf::vt::frame_tracker_t> tracker;  ///< Frames in flight; created once the rate settings are known.
     logging::min_max_avg_periodic_logger<double> frame_size_logger = {debug, "VideoToolbox: encoded frame sizes in kB", ""};  ///< Periodic encoded frame size statistics.
     // Pointer identity only, never dereferenced; used to notice mid-stream parameter set changes
     CMFormatDescriptionRef last_format = nullptr;
+    CMFormatDescriptionRef cached_ps_format = nullptr;  ///< Format pointer corresponding to `cached_parameter_sets`.
+    std::vector<std::vector<std::uint8_t>> cached_parameter_sets;  ///< Rewritten zero-reorder parameter sets for IDR frames.
   };
 
   /**
@@ -1101,7 +1125,76 @@ namespace platf::vt {
     return kCVPixelFormatType_32BGRA;
   }
 
-  bool append_annexb(CMSampleBufferRef sample_buffer, bool idr, std::vector<uint8_t> &out, const hdr_sei_fallback_t *hdr_sei_fallback) {
+  bool build_low_latency_parameter_sets(
+    CMFormatDescriptionRef format,
+    const video::sunshine_colorspace_t &colorspace,
+    std::vector<std::vector<std::uint8_t>> &out_parameter_sets
+  ) {
+    out_parameter_sets.clear();
+    if (!format) {
+      return false;
+    }
+
+    const bool hevc = CMFormatDescriptionGetMediaSubType(format) == kCMVideoCodecType_HEVC;
+    size_t count = 0;
+    const uint8_t *first_ps = nullptr;
+    size_t first_size = 0;
+    const auto count_status = hevc ?
+                                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, &first_ps, &first_size, &count, nullptr) :
+                                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, &first_ps, &first_size, &count, nullptr);
+    if (count_status != noErr || count == 0) {
+      return false;
+    }
+
+    std::vector<std::span<const std::uint8_t>> raw_sets;
+    raw_sets.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      const uint8_t *ps = nullptr;
+      size_t ps_size = 0;
+      const auto status = hevc ?
+                            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, i, &ps, &ps_size, nullptr, nullptr) :
+                            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &ps, &ps_size, nullptr, nullptr);
+      if (status != noErr || !ps || ps_size == 0) {
+        return false;
+      }
+      raw_sets.emplace_back(ps, ps_size);
+    }
+
+    if (!hevc) {
+      auto rewritten_sps = cbs::rewrite_h264_sps_nal(raw_sets[0], colorspace);
+      if (rewritten_sps.empty()) {
+        return false;
+      }
+      out_parameter_sets.push_back(std::move(rewritten_sps));
+      for (size_t i = 1; i < raw_sets.size(); ++i) {
+        out_parameter_sets.emplace_back(raw_sets[i].begin(), raw_sets[i].end());
+      }
+      return true;
+    }
+
+    if (raw_sets.size() < 2) {
+      return false;
+    }
+    std::vector<std::uint8_t> rewritten_vps;
+    std::vector<std::uint8_t> rewritten_sps;
+    if (!cbs::rewrite_hevc_vps_sps_nals(raw_sets[0], raw_sets[1], colorspace, rewritten_vps, rewritten_sps)) {
+      return false;
+    }
+    out_parameter_sets.push_back(std::move(rewritten_vps));
+    out_parameter_sets.push_back(std::move(rewritten_sps));
+    for (size_t i = 2; i < raw_sets.size(); ++i) {
+      out_parameter_sets.emplace_back(raw_sets[i].begin(), raw_sets[i].end());
+    }
+    return true;
+  }
+
+  bool append_annexb(
+    CMSampleBufferRef sample_buffer,
+    bool idr,
+    std::vector<uint8_t> &out,
+    const hdr_sei_fallback_t *hdr_sei_fallback,
+    const std::vector<std::vector<std::uint8_t>> *parameter_sets_override
+  ) {
     constexpr uint8_t start_code[] = {0, 0, 0, 1};
     const auto start_size = out.size();
     auto restore_out = util::fail_guard([&]() {
@@ -1130,25 +1223,43 @@ namespace platf::vt {
     }
 
     if (idr) {
-      for (size_t i = 0; i < parameter_set_count; ++i) {
-        const uint8_t *ps = nullptr;
-        size_t ps_size = 0;
-        const auto status = hevc ?
-                              CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, i, &ps, &ps_size, nullptr, nullptr) :
-                              CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &ps, &ps_size, nullptr, nullptr);
-        if (status != noErr || !ps_size) {
-          BOOST_LOG(error) << "VideoToolbox parameter set "sv << i << " query failed: "sv << status;
-          return false;
-        }
-        if (i == 0) {
-          const int nal_type = hevc ? ((ps[0] >> 1) & 0x3f) : (ps[0] & 0x1f);
-          const int expected = hevc ? 32 : 7;  // Moonlight requires VPS-first (HEVC) / SPS-first (H.264) IDR frames
-          if (nal_type != expected) {
-            BOOST_LOG(error) << "VideoToolbox emitted unexpected leading parameter set NAL type "sv << nal_type;
+      if (parameter_sets_override && !parameter_sets_override->empty()) {
+        for (size_t i = 0; i < parameter_sets_override->size(); ++i) {
+          const auto &ps = (*parameter_sets_override)[i];
+          if (ps.empty()) {
+            return false;
           }
+          if (i == 0) {
+            const int nal_type = hevc ? ((ps[0] >> 1) & 0x3f) : (ps[0] & 0x1f);
+            const int expected = hevc ? 32 : 7;
+            if (nal_type != expected) {
+              BOOST_LOG(error) << "VideoToolbox emitted unexpected leading parameter set NAL type "sv << nal_type;
+            }
+          }
+          out.insert(out.end(), std::begin(start_code), std::end(start_code));
+          out.insert(out.end(), ps.begin(), ps.end());
         }
-        out.insert(out.end(), std::begin(start_code), std::end(start_code));
-        out.insert(out.end(), ps, ps + ps_size);
+      } else {
+        for (size_t i = 0; i < parameter_set_count; ++i) {
+          const uint8_t *ps = nullptr;
+          size_t ps_size = 0;
+          const auto status = hevc ?
+                                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, i, &ps, &ps_size, nullptr, nullptr) :
+                                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &ps, &ps_size, nullptr, nullptr);
+          if (status != noErr || !ps_size) {
+            BOOST_LOG(error) << "VideoToolbox parameter set "sv << i << " query failed: "sv << status;
+            return false;
+          }
+          if (i == 0) {
+            const int nal_type = hevc ? ((ps[0] >> 1) & 0x3f) : (ps[0] & 0x1f);
+            const int expected = hevc ? 32 : 7;  // Moonlight requires VPS-first (HEVC) / SPS-first (H.264) IDR frames
+            if (nal_type != expected) {
+              BOOST_LOG(error) << "VideoToolbox emitted unexpected leading parameter set NAL type "sv << nal_type;
+            }
+          }
+          out.insert(out.end(), std::begin(start_code), std::end(start_code));
+          out.insert(out.end(), ps, ps + ps_size);
+        }
       }
     }
 

@@ -142,9 +142,30 @@ namespace platf::vt {
    * @param idr Whether the sample buffer holds a sync (IDR) frame.
    * @param out Vector that receives the Annex-B bytes; left unchanged when conversion fails.
    * @param hdr_sei_fallback Optional HDR10 SEI payloads used on HEVC IDR frames when absent from both the bitstream and `CMFormatDescription`.
+   * @param parameter_sets_override Optional rewritten parameter-set NAL units (without start codes) emitted on IDR frames instead of the raw `CMFormatDescription` parameter sets.
    * @return True when the complete frame was converted.
    */
-  bool append_annexb(CMSampleBufferRef sample_buffer, bool idr, std::vector<uint8_t> &out, const hdr_sei_fallback_t *hdr_sei_fallback = nullptr);
+  bool append_annexb(
+    CMSampleBufferRef sample_buffer,
+    bool idr,
+    std::vector<uint8_t> &out,
+    const hdr_sei_fallback_t *hdr_sei_fallback = nullptr,
+    const std::vector<std::vector<std::uint8_t>> *parameter_sets_override = nullptr
+  );
+
+  /**
+   * @brief Extract and rewrite H.264 or HEVC parameter sets from a VideoToolbox `CMFormatDescriptionRef` for zero-reorder TV decode.
+   *
+   * @param format VideoToolbox output format description.
+   * @param colorspace Negotiated Sunshine colorspace metadata.
+   * @param out_parameter_sets Receives ordered parameter-set NAL units without start codes (H.264: SPS, PPS...; HEVC: VPS, SPS, PPS...).
+   * @return `true` when parameter sets were extracted and rewritten cleanly.
+   */
+  bool build_low_latency_parameter_sets(
+    CMFormatDescriptionRef format,
+    const video::sunshine_colorspace_t &colorspace,
+    std::vector<std::vector<std::uint8_t>> &out_parameter_sets
+  );
 
   /**
    * @brief Compute the frame rate to declare to a VideoToolbox compression session.

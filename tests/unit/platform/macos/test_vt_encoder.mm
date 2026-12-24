@@ -26,6 +26,7 @@
   #import <VideoToolbox/VideoToolbox.h>
 
   // local includes
+  #include <src/cbs.h>
   #include <src/platform/macos/av_img_t.h>
   #include <src/platform/macos/display_helpers.h>
   #include <src/platform/macos/vt_encoder.h>
@@ -480,6 +481,41 @@ TEST(VTEncoder, HevcIdrPrependsVpsSpsPps) {
   bytes_t out;
   ASSERT_TRUE(platf::vt::append_annexb(sample.get(), true, out));
   EXPECT_EQ(out, annexb({hevc_vps, hevc_sps, hevc_pps, hevc_idr_slice}));
+}
+
+TEST(VTEncoder, BuildsLowLatencyZeroReorderParameterSetsForH264AndHevcFormats) {
+  auto h264_fmt = make_h264_format({h264_sps, h264_pps});
+  std::vector<bytes_t> rewritten_h264;
+  ASSERT_TRUE(platf::vt::build_low_latency_parameter_sets(h264_fmt.get(), {video::colorspace_e::rec709, false, 8}, rewritten_h264));
+  ASSERT_EQ(rewritten_h264.size(), 2u);
+  EXPECT_EQ(rewritten_h264[1], h264_pps);
+  const auto h264_info = cbs::inspect_sps_nal(rewritten_h264[0], false);
+  ASSERT_TRUE(h264_info.valid);
+  EXPECT_TRUE(h264_info.vui_present);
+  EXPECT_EQ(h264_info.max_num_reorder, 0);
+  EXPECT_EQ(h264_info.max_dec_buffering, 10);
+
+  auto hevc_fmt = make_hevc_format();
+  std::vector<bytes_t> rewritten_hevc;
+  ASSERT_TRUE(platf::vt::build_low_latency_parameter_sets(hevc_fmt.get(), {video::colorspace_e::rec709, false, 8}, rewritten_hevc));
+  ASSERT_EQ(rewritten_hevc.size(), 3u);
+  EXPECT_EQ(rewritten_hevc[2], hevc_pps);
+  const auto hevc_info = cbs::inspect_sps_nal(rewritten_hevc[1], true, rewritten_hevc[0]);
+  ASSERT_TRUE(hevc_info.valid);
+  EXPECT_TRUE(hevc_info.vui_present);
+  EXPECT_EQ(hevc_info.max_num_reorder, 0);
+  EXPECT_EQ(hevc_info.max_dec_buffering, 5);
+
+  const uint8_t *ptrs[] = {rewritten_hevc[0].data(), rewritten_hevc[1].data(), rewritten_hevc[2].data()};
+  const size_t sizes[] = {rewritten_hevc[0].size(), rewritten_hevc[1].size(), rewritten_hevc[2].size()};
+  CMFormatDescriptionRef reparsed_raw = nullptr;
+  ASSERT_EQ(CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault, 3, ptrs, sizes, 4, nullptr, &reparsed_raw), noErr);
+  cf_ptr<CMFormatDescriptionRef> reparsed {reparsed_raw};
+
+  auto sample = make_sample(hevc_fmt.get(), avcc({hevc_idr_slice}));
+  bytes_t out;
+  ASSERT_TRUE(platf::vt::append_annexb(sample.get(), true, out, nullptr, &rewritten_hevc));
+  EXPECT_EQ(out, annexb({rewritten_hevc[0], rewritten_hevc[1], hevc_pps, hevc_idr_slice}));
 }
 
 TEST(VTEncoder, HevcIdrAppendsMissingHdrSeiAlongsideUnrelatedPrefixSei) {
@@ -1140,6 +1176,14 @@ TEST_P(VTEncodeDeviceTest, FirstSubmissionReturnsAfterItsIdrFrameIsDelivered) {
   EXPECT_EQ(collector.frames[0].frame_index, 1u);
   EXPECT_TRUE(collector.frames[0].idr);
   EXPECT_FALSE(collector.frames[0].data.empty());
+
+  const auto nalus = split_annexb_nalus(collector.frames[0].data);
+  ASSERT_GE(nalus.size(), GetParam() ? 4u : 3u);
+  const auto sps_info = GetParam() ? cbs::inspect_sps_nal(nalus[1], true, nalus[0]) : cbs::inspect_sps_nal(nalus[0], false);
+  ASSERT_TRUE(sps_info.valid);
+  EXPECT_TRUE(sps_info.vui_present);
+  EXPECT_EQ(sps_info.max_num_reorder, 0);
+  EXPECT_GE(sps_info.max_dec_buffering, 1);
 }
 
 TEST_P(VTEncodeDeviceTest, DeliversEveryFrameOnceInSubmissionOrder) {

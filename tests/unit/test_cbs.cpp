@@ -114,3 +114,109 @@ TEST_P(CodedBitstreamTest, RewrittenParameterSetsRetainValidVuiMetadata) {
 }
 
 INSTANTIATE_TEST_SUITE_P(SoftwareCodecs, CodedBitstreamTest, testing::Values(AV_CODEC_ID_H264, AV_CODEC_ID_HEVC));
+
+TEST(CodedBitstreamRawNalTest, RewritesHardwareVideoToolboxH264AndHevcSpsToZeroReorder) {
+  // Captured hardware VideoToolbox 64x64 parameter sets: H.264 has max_num_ref_frames=10 and vui=0;
+  // HEVC has sps_max_dec_pic_buffering=5, sps_max_num_reorder_pics=2, and vui=0.
+  const std::vector<std::uint8_t> vt_h264_sps = {0x27, 0x64, 0x00, 0x0b, 0xac, 0x56, 0x2c, 0x30, 0xde, 0x04, 0x18, 0x45};
+  const std::vector<std::uint8_t> vt_hevc_vps = {
+    0x40,
+    0x01,
+    0x0c,
+    0x01,
+    0xff,
+    0xff,
+    0x01,
+    0x60,
+    0x00,
+    0x00,
+    0x03,
+    0x00,
+    0xb0,
+    0x00,
+    0x00,
+    0x03,
+    0x00,
+    0x00,
+    0x03,
+    0x00,
+    0x1e,
+    0x15,
+    0xc0,
+    0x90
+  };
+  const std::vector<std::uint8_t> vt_hevc_sps = {
+    0x42,
+    0x01,
+    0x01,
+    0x01,
+    0x60,
+    0x00,
+    0x00,
+    0x03,
+    0x00,
+    0xb0,
+    0x00,
+    0x00,
+    0x03,
+    0x00,
+    0x00,
+    0x03,
+    0x00,
+    0x1e,
+    0xa0,
+    0x14,
+    0x20,
+    0x41,
+    0xc1,
+    0x8f,
+    0x88,
+    0x15,
+    0xee,
+    0x45,
+    0x95,
+    0x10
+  };
+
+  const auto orig_h264_info = cbs::inspect_sps_nal(vt_h264_sps, false);
+  ASSERT_TRUE(orig_h264_info.valid);
+  EXPECT_FALSE(orig_h264_info.vui_present);
+  EXPECT_EQ(orig_h264_info.max_num_reorder, -1);
+
+  const video::sunshine_colorspace_t rec709_full {video::colorspace_e::rec709, true, 8};
+  const auto rewritten_h264 = cbs::rewrite_h264_sps_nal(vt_h264_sps, rec709_full);
+  ASSERT_FALSE(rewritten_h264.empty());
+  const auto h264_info = cbs::inspect_sps_nal(rewritten_h264, false);
+  ASSERT_TRUE(h264_info.valid);
+  EXPECT_TRUE(h264_info.vui_present);
+  EXPECT_EQ(h264_info.max_num_reorder, 0);
+  EXPECT_EQ(h264_info.max_dec_buffering, 10);
+  EXPECT_TRUE(h264_info.full_range);
+  EXPECT_EQ(h264_info.colour_primaries, AVCOL_PRI_BT709);
+  EXPECT_EQ(h264_info.transfer_characteristics, AVCOL_TRC_BT709);
+  EXPECT_EQ(h264_info.matrix_coefficients, AVCOL_SPC_BT709);
+
+  const auto orig_hevc_info = cbs::inspect_sps_nal(vt_hevc_sps, true, vt_hevc_vps);
+  ASSERT_TRUE(orig_hevc_info.valid);
+  EXPECT_FALSE(orig_hevc_info.vui_present);
+  EXPECT_EQ(orig_hevc_info.max_num_reorder, 2);
+  EXPECT_EQ(orig_hevc_info.max_dec_buffering, 5);
+
+  const video::sunshine_colorspace_t hdr_pq {video::colorspace_e::bt2020, false, 10};
+  std::vector<std::uint8_t> rewritten_vps;
+  std::vector<std::uint8_t> rewritten_sps;
+  ASSERT_TRUE(cbs::rewrite_hevc_vps_sps_nals(vt_hevc_vps, vt_hevc_sps, hdr_pq, rewritten_vps, rewritten_sps));
+  const auto hevc_info = cbs::inspect_sps_nal(rewritten_sps, true, rewritten_vps);
+  ASSERT_TRUE(hevc_info.valid);
+  EXPECT_TRUE(hevc_info.vui_present);
+  EXPECT_EQ(hevc_info.max_num_reorder, 0);
+  EXPECT_EQ(hevc_info.max_dec_buffering, 5);
+  EXPECT_FALSE(hevc_info.full_range);
+  EXPECT_EQ(hevc_info.colour_primaries, AVCOL_PRI_BT2020);
+  EXPECT_EQ(hevc_info.transfer_characteristics, AVCOL_TRC_SMPTE2084);
+  EXPECT_EQ(hevc_info.matrix_coefficients, AVCOL_SPC_BT2020_NCL);
+
+  // Malformed or empty NAL inputs fail cleanly without crashing.
+  EXPECT_TRUE(cbs::rewrite_h264_sps_nal({}, rec709_full).empty());
+  EXPECT_FALSE(cbs::rewrite_hevc_vps_sps_nals({}, vt_hevc_sps, hdr_pq, rewritten_vps, rewritten_sps));
+}
