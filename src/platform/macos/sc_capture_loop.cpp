@@ -42,6 +42,24 @@ namespace platf::sckit {
     return take_hdr_capture_failure();
   }
 
+  bool backend_policy_t::note_frameless_stop() {
+    const int count = _frameless_stops.fetch_add(1) + 1;
+    if (count >= k_max_frameless_stops) {
+      _frameless_stops = 0;
+      note_stream_start_failure();
+      return true;
+    }
+    return false;
+  }
+
+  void backend_policy_t::reset_frameless_stops() {
+    _frameless_stops = 0;
+  }
+
+  int backend_policy_t::frameless_stops() const {
+    return _frameless_stops.load();
+  }
+
   backend_policy_t &backend_policy() {
     thread_local backend_policy_t policy;
     return policy;
@@ -72,12 +90,21 @@ namespace platf::sckit {
       source.stop();
     });
 
+    bool delivered_frame = false;
+
     while (true) {
       // The stream pushes frames on its own; wait for the next one, waking periodically
       // to report a timeout and to notice interrupt requests.
       source.wait_frame(poll_interval);
 
       if (source.stopped()) {
+        if (source.user_stopped()) {
+          policy.reset_frameless_stops();
+          return capture_e::capture_error;
+        }
+        if (!delivered_frame) {
+          (void) policy.note_frameless_stop();
+        }
         // Rebuild after an unexpected stop or rejected configuration update.
         return capture_e::reinit;
       }
@@ -110,6 +137,9 @@ namespace platf::sckit {
       if (!process_frame(sample_buffer, img_out.get())) {
         continue;
       }
+
+      delivered_frame = true;
+      policy.reset_frameless_stops();
 
       if (!push_captured_image_cb(std::move(img_out), true)) {
         return capture_e::ok;

@@ -6,6 +6,7 @@
 
 // local includes
 #include "src/logging.h"
+#include "src/platform/macos/sc_await.h"
 
 using namespace std::literals;
 
@@ -19,24 +20,24 @@ static const char *error_description(NSError *error) {
   return error && error.localizedDescription ? error.localizedDescription.UTF8String : "unknown error";
 }
 
+/**
+ * @brief Query `SCShareableContent` with a bounded completion timeout.
+ *
+ * @return Retained shareable content, or nil on timeout or error.
+ */
 static SCShareableContent *copyShareableContent(void) {
-  __block SCShareableContent *shareableContent = nil;
-  dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-
-  [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *content_error) {
-    if (content_error) {
-      BOOST_LOG(error) << "SCCapture failed to get shareable content: "sv << error_description(content_error);
-    } else {
-      shareableContent = [content retain];
-    }
-
-    dispatch_semaphore_signal(semaphore);
-  }];
-
-  dispatch_semaphore_wait(semaphore, DISPATCH_TIME_FOREVER);
-  dispatch_release(semaphore);
-
-  return shareableContent;
+  id result = nil;
+  const bool ok = platf::sc_await_completion(
+    ^(platf::sc_completion_t done) {
+      [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *content_error) {
+        done(content, content_error);
+      }];
+    },
+    platf::sc_completion_timeout,
+    "SCCapture getShareableContent",
+    &result
+  );
+  return ok ? (SCShareableContent *) result : nil;
 }
 
 BOOL SCIsPrivacyIndicatorWindow(NSString *title, NSString *bundle_identifier) {
@@ -115,6 +116,9 @@ API_AVAILABLE(macos(14.0))
     self.pixelFormat = kCVPixelFormatType_32BGRA;
     self.hdrEnabled = NO;
     self.hdrStartFailed = NO;
+    self.colorSpaceName = kCGColorSpaceSRGB;
+    self.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+    self.userStopped = NO;
 
     if (mode) {
       self.frameWidth = (int) CGDisplayModeGetPixelWidth(mode);
@@ -287,18 +291,19 @@ API_AVAILABLE(macos(14.0))
     return nil;
   }
 
-  __block NSError *start_error = nil;
-  dispatch_semaphore_t started = dispatch_semaphore_create(0);
-  [stream startCaptureWithCompletionHandler:^(NSError *completion_error) {
-    start_error = [completion_error retain];
-    dispatch_semaphore_signal(started);
-  }];
-  dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
-  dispatch_release(started);
+  const bool started = platf::sc_await_completion(
+    ^(platf::sc_completion_t done) {
+      [stream startCaptureWithCompletionHandler:^(NSError *completion_error) {
+        done(nil, completion_error);
+      }];
+    },
+    platf::sc_completion_timeout,
+    "SCCapture startCapture",
+    nullptr
+  );
 
-  if (start_error) {
-    BOOST_LOG(error) << "SCCapture failed to start capture stream: "sv << error_description(start_error);
-    [start_error release];
+  if (!started) {
+    [stream stopCaptureWithCompletionHandler:^(NSError *stop_error) {}];
     [stream release];
     return nil;
   }
@@ -316,6 +321,7 @@ API_AVAILABLE(macos(14.0))
     self.stopping = NO;
     self.streamFailed = NO;
     self.hdrStartFailed = NO;
+    self.userStopped = NO;
     _updatingCursor = NO;
     self.captureSignal = dispatch_semaphore_create(0);
     self.frameSignal = dispatch_semaphore_create(0);
@@ -341,12 +347,20 @@ API_AVAILABLE(macos(14.0))
     config.showsCursor = visible;
     config.captureResolution = SCCaptureResolutionBest;
     config.preservesAspectRatio = YES;
+    bool applied_hdr_colorspace = false;
     if (@available(macOS 15.0, *)) {
       if (self.hdrEnabled) {
         config.captureDynamicRange = SCCaptureDynamicRangeHDRCanonicalDisplay;
         config.colorSpaceName = kCGColorSpaceITUR_2100_PQ;
         config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+        applied_hdr_colorspace = true;
       }
+    }
+    if (!applied_hdr_colorspace) {
+      // Explicit SDR colorimetry makes WindowServer convert wide-gamut (Display P3 / XDR)
+      // framebuffers into the negotiated target gamut instead of leaking P3 primaries as Rec.709.
+      config.colorSpaceName = self.colorSpaceName ?: kCGColorSpaceSRGB;
+      config.colorMatrix = self.colorMatrix ?: kCVImageBufferYCbCrMatrix_ITU_R_709_2;
     }
     // Slightly below the target interval: an interval of exactly 1/fps beats against
     // WindowServer's delivery clock and suppresses frames that arrive marginally early.
@@ -378,16 +392,25 @@ API_AVAILABLE(macos(14.0))
   }
 
   // Apple documents only BGRA, l10r, 420v and 420f for SCStreamConfiguration.pixelFormat;
-  // 10-bit sessions request the undocumented (but in practice accepted) x420. If the
-  // runtime rejects it, retry with 8-bit 420v: VideoToolbox accepts 8-bit input into a
-  // Main10 encode session, so the negotiated stream survives with 8-bit-sourced content.
-  if (!stream && self.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
-    BOOST_LOG(warning) << "SCCapture 10-bit capture format was rejected, falling back to 8-bit capture"sv;
-    @synchronized(self) {
-      self.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-      self.streamConfiguration.pixelFormat = self.pixelFormat;
+  // 10-bit sessions may request x420, xf20, or l10r. If the runtime rejects a 10-bit format,
+  // retry with the matching 8-bit format so the negotiated Main10 stream survives.
+  if (!stream) {
+    OSType fallback_format = 0;
+    if (self.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange) {
+      fallback_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    } else if (self.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange) {
+      fallback_format = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    } else if (self.pixelFormat == kCVPixelFormatType_ARGB2101010LEPacked) {
+      fallback_format = kCVPixelFormatType_32BGRA;
     }
-    stream = [self startConfiguredStream];
+    if (fallback_format != 0) {
+      BOOST_LOG(warning) << "SCCapture 10-bit capture format was rejected, falling back to 8-bit capture"sv;
+      @synchronized(self) {
+        self.pixelFormat = fallback_format;
+        self.streamConfiguration.pixelFormat = self.pixelFormat;
+      }
+      stream = [self startConfiguredStream];
+    }
   }
 
   if (!stream) {
@@ -477,6 +500,9 @@ API_AVAILABLE(macos(14.0))
     }
 
     BOOST_LOG(error) << "SCCapture stream stopped: "sv << error_description(stop_error);
+    if (stop_error && [stop_error.domain isEqualToString:SCStreamErrorDomain] && stop_error.code == SCStreamErrorUserStopped) {
+      self.userStopped = YES;
+    }
     self.streamFailed = YES;
 
     // Wake the capture loop so the pipeline tears down and reinitializes.

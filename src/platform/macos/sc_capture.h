@@ -71,6 +71,18 @@ API_AVAILABLE(macos(14.0))
  * @brief Whether an HDR-configured stream failed to start so the capture loop can reinitialize cleanly in SDR.
  */
 @property (nonatomic, assign) BOOL hdrStartFailed;
+/**
+ * @brief Target CGColorSpace name for SDR capture (defaults to `kCGColorSpaceSRGB`).
+ */
+@property (nonatomic, assign) CFStringRef colorSpaceName;
+/**
+ * @brief Target YCbCr color matrix for SDR YUV capture (defaults to `kCVImageBufferYCbCrMatrix_ITU_R_709_2`).
+ */
+@property (nonatomic, assign) CFStringRef colorMatrix;
+/**
+ * @brief Whether the stream stopped because the user explicitly ended screen sharing (`SCStreamErrorUserStopped`).
+ */
+@property (atomic, assign) BOOL userStopped;
 
 /**
  * @brief Content filter selecting the captured display.

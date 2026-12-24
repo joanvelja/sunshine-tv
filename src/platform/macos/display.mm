@@ -60,7 +60,10 @@ namespace platf {
 
     OSType videotoolbox_pixel_format(const video::config_t &config, bool is_hdr) {
       const auto colorspace {video::colorspace_from_client_config(config, is_hdr)};
-      return colorspace.bit_depth == 10 ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+      if (colorspace.bit_depth == 10) {
+        return colorspace.full_range ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+      }
+      return colorspace.full_range ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     }
 
     /**
@@ -256,6 +259,10 @@ namespace platf {
         }
 
         return false;
+      }
+
+      [[nodiscard]] bool user_stopped() const override {
+        return capture.userStopped;
       }
 
       /**
@@ -652,10 +659,29 @@ namespace platf {
             }
             const bool hdr_active {want_hdr && display->is_hdr()};
             display->watch_hdr_changes = want_hdr && display_helpers::supports_hdr_capture();
+            const auto colorspace {video::colorspace_from_client_config(config, hdr_active)};
             const auto pixel_format {videotoolbox_pixel_format(config, hdr_active)};
             [display->sc_capture setFrameWidth:config.width frameHeight:config.height];
             display->sc_capture.pixelFormat = pixel_format;
             display->sc_capture.hdrEnabled = hdr_active ? YES : NO;
+            if (!hdr_active) {
+              switch (colorspace.colorspace) {
+                case video::colorspace_e::bt2020sdr:
+                  display->sc_capture.colorSpaceName = kCGColorSpaceITUR_2020;
+                  display->sc_capture.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+                  break;
+                case video::colorspace_e::rec601:
+                  display->sc_capture.colorSpaceName = kCGColorSpaceSRGB;
+                  display->sc_capture.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4;
+                  break;
+                case video::colorspace_e::rec709:
+                case video::colorspace_e::bt2020:
+                default:
+                  display->sc_capture.colorSpaceName = kCGColorSpaceSRGB;
+                  display->sc_capture.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+                  break;
+              }
+            }
           }
 
           return display;

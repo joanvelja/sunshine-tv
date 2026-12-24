@@ -21,9 +21,26 @@
   #import <Foundation/Foundation.h>
 
   // local includes
+  #include <src/platform/macos/sc_await.h>
   #import <src/platform/macos/sc_capture.h>
   #include <src/platform/macos/sc_capture_loop.h>
   #include <src/utility.h>
+
+/**
+ * @brief Object that counts its deallocations to verify completion ownership without leaks.
+ */
+@interface DeallocCounter: NSObject
+@property (nonatomic, assign) std::atomic_int *deallocs;  ///< Counter incremented on dealloc.
+@end
+
+@implementation DeallocCounter
+
+- (void)dealloc {
+  ++*self.deallocs;
+  [super dealloc];
+}
+
+@end
 
 /**
  * @brief Stream double that completes configuration updates on demand.
@@ -103,6 +120,7 @@ namespace {
 
     bool start_result = true;  ///< Result returned by start().
     bool hdr_failed = false;  ///< Whether a failed start() came from HDR setup.
+    bool user_did_stop = false;  ///< Whether the stop came from SCStreamErrorUserStopped.
     std::deque<event_e> events;  ///< Events replayed in order.
     int start_calls = 0;  ///< Number of start() calls.
     int stop_calls = 0;  ///< Number of stop() calls.
@@ -131,6 +149,10 @@ namespace {
 
     [[nodiscard]] bool stopped() const override {
       return !events.empty() && events.front() == event_e::stop;
+    }
+
+    [[nodiscard]] bool user_stopped() const override {
+      return user_did_stop;
     }
 
     CMSampleBufferRef copy_latest_sample_buffer() override {
@@ -321,6 +343,7 @@ API_AVAILABLE(macos(14.0))
 @property (nonatomic, retain) NSMutableArray *startedStreams;  ///< Streams started, in order.
 @property (nonatomic, retain) NSMutableArray *scheduled;  ///< Delayed blocks, run by the test.
 @property (nonatomic) BOOL stopDuringLookup;  ///< Stop the capture from inside the next content lookup.
+@property (nonatomic, assign) int failNextStreamStarts;  ///< Number of upcoming startConfiguredStream calls to fail.
 @end
 
 /**
@@ -367,6 +390,10 @@ static int test_capture_deallocs = 0;
 }
 
 - (SCStream *)startConfiguredStream {
+  if (self.failNextStreamStarts > 0) {
+    --self.failNextStreamStarts;
+    return nil;
+  }
   FakeStream *stream = [[FakeStream alloc] init];
   stream.initialFilter = self.contentFilter;
   [self.startedStreams addObject:stream];
@@ -940,5 +967,164 @@ TEST(SCCaptureLoop, FailedCursorUpdateWakesCaptureForReinitialization) {
     EXPECT_EQ(stream.updateCount, 1);
     [capture stopCapture];
   }
+}
+
+TEST(SCCaptureLoop, ThreeConsecutiveFramelessStopsEscalateToStreamStartFailure) {
+  using event_e = fake_frame_source_t::event_e;
+  platf::sckit::backend_policy_t policy;
+  fake_pipeline_t pipeline;
+
+  for (int attempt = 1; attempt < platf::sckit::k_max_frameless_stops; ++attempt) {
+    fake_frame_source_t dying;
+    dying.events = {event_e::stop};
+    EXPECT_EQ(pipeline.run(dying, policy), platf::capture_e::reinit);
+    EXPECT_EQ(policy.frameless_stops(), attempt);
+    EXPECT_FALSE(policy.stream_start_failed());
+  }
+
+  fake_frame_source_t final_dying;
+  final_dying.events = {event_e::stop};
+  EXPECT_EQ(pipeline.run(final_dying, policy), platf::capture_e::reinit);
+  EXPECT_EQ(policy.frameless_stops(), 0);
+  EXPECT_TRUE(policy.stream_start_failed());
+}
+
+TEST(SCCaptureLoop, DeliveredFrameResetsFramelessStopStreak) {
+  using event_e = fake_frame_source_t::event_e;
+  platf::sckit::backend_policy_t policy;
+  fake_pipeline_t pipeline;
+
+  for (int attempt = 1; attempt < platf::sckit::k_max_frameless_stops; ++attempt) {
+    fake_frame_source_t dying;
+    dying.events = {event_e::stop};
+    EXPECT_EQ(pipeline.run(dying, policy), platf::capture_e::reinit);
+  }
+  ASSERT_EQ(policy.frameless_stops(), platf::sckit::k_max_frameless_stops - 1);
+
+  fake_frame_source_t healthy_then_stopped;
+  healthy_then_stopped.events = {event_e::frame, event_e::stop};
+  EXPECT_EQ(pipeline.run(healthy_then_stopped, policy), platf::capture_e::reinit);
+  EXPECT_EQ(policy.frameless_stops(), 0);
+  EXPECT_FALSE(policy.stream_start_failed());
+}
+
+TEST(SCCaptureLoop, UserStoppingShareEndsCaptureWithoutReinit) {
+  using event_e = fake_frame_source_t::event_e;
+  platf::sckit::backend_policy_t policy;
+  fake_pipeline_t pipeline;
+
+  fake_frame_source_t stopped_by_user;
+  stopped_by_user.user_did_stop = true;
+  stopped_by_user.events = {event_e::stop};
+  EXPECT_EQ(pipeline.run(stopped_by_user, policy), platf::capture_e::capture_error);
+  EXPECT_EQ(policy.frameless_stops(), 0);
+  EXPECT_FALSE(policy.stream_start_failed());
+
+  if (@available(macOS 14.0, *)) {
+    SCCapture *capture = [[[SCCapture alloc] init] autorelease];
+    SCStream *stream = nil;
+    NSError *user_error = [NSError errorWithDomain:SCStreamErrorDomain code:SCStreamErrorUserStopped userInfo:nil];
+    [capture stream:stream didStopWithError:user_error];
+    EXPECT_TRUE(capture.streamFailed);
+    EXPECT_TRUE(capture.userStopped);
+  }
+}
+
+TEST(SCCaptureLoop, SdrCaptureConfiguresExplicitColorSpaceAndTenBitFallbacks) {
+  if (@available(macOS 14.0, *)) {
+    @autoreleasepool {
+      capture_owner_t sdr_owner = make_capture(make_content({test_display_id}, @[]));
+      TestSCCapture *sdr = sdr_owner.get();
+      sdr.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+      sdr.colorSpaceName = kCGColorSpaceITUR_2020;
+      sdr.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020;
+      sdr.failNextStreamStarts = 1;
+
+      ASSERT_NE([sdr captureVideoWithCursor:YES], nullptr);
+      EXPECT_EQ(sdr.pixelFormat, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+      EXPECT_TRUE(CFEqual(sdr.streamConfiguration.colorSpaceName, kCGColorSpaceITUR_2020));
+      EXPECT_TRUE(CFEqual(sdr.streamConfiguration.colorMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020));
+
+      capture_owner_t rgb10_owner = make_capture(make_content({test_display_id}, @[]));
+      TestSCCapture *rgb10 = rgb10_owner.get();
+      rgb10.pixelFormat = kCVPixelFormatType_ARGB2101010LEPacked;
+      rgb10.colorSpaceName = nullptr;
+      rgb10.colorMatrix = nullptr;
+      rgb10.failNextStreamStarts = 1;
+
+      ASSERT_NE([rgb10 captureVideoWithCursor:NO], nullptr);
+      EXPECT_EQ(rgb10.pixelFormat, kCVPixelFormatType_32BGRA);
+      EXPECT_TRUE(CFEqual(rgb10.streamConfiguration.colorSpaceName, kCGColorSpaceSRGB));
+      EXPECT_TRUE(CFEqual(rgb10.streamConfiguration.colorMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2));
+    }
+  }
+}
+
+TEST(ScAwaitCompletionTest, ReturnsTheRetainedResult) {
+  std::atomic_int deallocs {0};
+  DeallocCounter *object {[[DeallocCounter alloc] init]};
+  object.deallocs = &deallocs;
+
+  const auto start = ^(platf::sc_completion_t done) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      done(object, nil);
+    });
+  };
+  id result {nil};
+  EXPECT_TRUE(platf::sc_await_completion(start, 1s, "test call", &result));
+  EXPECT_EQ(result, object);
+
+  [object release];
+  EXPECT_EQ(deallocs, 0);
+  [result release];
+  EXPECT_EQ(deallocs, 1);
+}
+
+TEST(ScAwaitCompletionTest, ErrorFails) {
+  const auto start = ^(platf::sc_completion_t done) {
+    done(nil, [NSError errorWithDomain:@"test" code:1 userInfo:nil]);
+  };
+  id result {nil};
+  EXPECT_FALSE(platf::sc_await_completion(start, 1s, "test call", &result));
+  EXPECT_EQ(result, nil);
+}
+
+TEST(ScAwaitCompletionTest, CompletionThatNeverFiresTimesOut) {
+  __block platf::sc_completion_t kept {nil};
+  const auto start = ^(platf::sc_completion_t done) {
+    kept = [done copy];
+  };
+
+  const auto begin {std::chrono::steady_clock::now()};
+  EXPECT_FALSE(platf::sc_await_completion(start, 50ms, "test call", nullptr));
+  const auto elapsed {std::chrono::steady_clock::now() - begin};
+  EXPECT_GE(elapsed, 50ms);
+  EXPECT_LT(elapsed, 1s);
+  [kept release];
+}
+
+TEST(ScAwaitCompletionTest, LateCompletionIsIgnoredWithoutLeaking) {
+  std::atomic_int deallocs {0};
+  DeallocCounter *object {[[DeallocCounter alloc] init]};
+  object.deallocs = &deallocs;
+  dispatch_semaphore_t late_done {dispatch_semaphore_create(0)};
+
+  const auto start = ^(platf::sc_completion_t done) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      done(object, nil);
+      dispatch_semaphore_signal(late_done);
+    });
+  };
+  id result {nil};
+  EXPECT_FALSE(platf::sc_await_completion(start, 20ms, "test call", &result));
+  EXPECT_EQ(result, nil);
+
+  ASSERT_EQ(dispatch_semaphore_wait(late_done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)), 0);
+  [object release];
+  for (int i = 0; i < 100 && deallocs == 0; ++i) {
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(deallocs, 1);
+  dispatch_release(late_done);
 }
 #endif

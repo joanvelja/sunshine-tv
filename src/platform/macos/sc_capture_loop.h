@@ -17,6 +17,11 @@
 
 namespace platf::sckit {
   /**
+   * @brief Consecutive frameless stream stops tolerated before escalating to the fallback backend.
+   */
+  inline constexpr int k_max_frameless_stops = 3;
+
+  /**
    * @brief Per-capture-thread policy deciding whether the next display may use ScreenCaptureKit.
    *
    * ScreenCaptureKit is selected when a display is created, but its stream can only be started once
@@ -81,9 +86,33 @@ namespace platf::sckit {
      */
     [[nodiscard]] bool take_hdr_capture_failure_for(mem_type_e hwdevice_type, int dynamic_range);
 
+    /**
+     * @brief Record that a started stream stopped unexpectedly before delivering any frames.
+     *
+     * Once `k_max_frameless_stops` consecutive frameless stops occur, the streak is reset and
+     * `note_stream_start_failure()` is recorded so the next rebuild falls back to AVFoundation
+     * instead of spinning indefinitely on a dying ScreenCaptureKit session.
+     *
+     * @return `true` when the streak hit `k_max_frameless_stops` and escalated to a start failure.
+     */
+    bool note_frameless_stop();
+
+    /**
+     * @brief Clear the consecutive frameless-stop streak after a usable frame is delivered or capture ends.
+     */
+    void reset_frameless_stops();
+
+    /**
+     * @brief Inspect the current consecutive frameless-stop count.
+     *
+     * @return Number of consecutive frameless stops recorded since the last delivered frame.
+     */
+    [[nodiscard]] int frameless_stops() const;
+
   private:
     std::atomic<bool> _stream_start_failed {false};  ///< Set by a stream start failure until a display takes it.
     std::atomic<bool> _hdr_capture_failed {false};  ///< Set by an HDR stream start failure until a display takes it.
+    std::atomic<int> _frameless_stops {0};  ///< Consecutive stops observed before any frame was pushed.
   };
 
   /**
@@ -140,6 +169,15 @@ namespace platf::sckit {
      * @return `true` after an unexpected stop or a failed configuration update.
      */
     [[nodiscard]] virtual bool stopped() const = 0;
+
+    /**
+     * @brief Report whether the user explicitly stopped sharing via macOS Control Center.
+     *
+     * @return `true` when capture should terminate with `capture_e::capture_error` rather than reinitializing.
+     */
+    [[nodiscard]] virtual bool user_stopped() const {
+      return false;
+    }
 
     /**
      * @brief Take ownership of the most recent frame.
